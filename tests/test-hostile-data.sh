@@ -84,8 +84,15 @@ mt_write_summary "$T_W/summary.txt" 2>/dev/null
 check "отрисовка: ничего не выполнилось"         '! ls "$T_W"/pwn* >/dev/null 2>&1'
 check "отрисовка: все страницы собраны"           '[ "$(ls "$T_W"/p-*.svg | wc -l)" -eq $(( ${#MT_PAGE_IDX[@]} + 1 )) ] && ! grep -L "</svg>" "$T_W"/p-*.svg | grep -q .'
 check "отрисовка: чужой разметки в SVG нет"       '! grep -q "<image\|<script\|href=\"x.png" "$T_W"/p-*.svg'
+check "отрисовка: bidi в SVG вырезан"             '! LC_ALL=C grep -q "$RLO" "$T_W"/p-*.svg'
 check "summary.txt: управляющих символов нет"     '! LC_ALL=C grep -q "$(printf "[\001-\011\013-\036\177]")" "$T_W/summary.txt"'
 check "summary.txt: bidi вырезан"                 '! LC_ALL=C grep -q "$RLO" "$T_W/summary.txt"'
+
+# Граничные числа: двойная точка в num10 и ведущий ноль (octal) в mt_uptime_ru
+num10 ".." 2>"$T_W/num10.err"; rc_num=$?
+check "num10: '..' -> 0 без ошибок"               '[ $rc_num = 0 ] && [ "$N10" = 0 ] && [ ! -s "$T_W/num10.err" ]'
+SYS_UP_S="08" mt_uptime_ru 2>"$T_W/up.err"; rc_up=$?
+check "mt_uptime_ru: '08' без ошибки octal"       '[ $rc_up = 0 ] && [ ! -s "$T_W/up.err" ]'
 
 # Текст от бэкенда/хостинга: mt_clean обязан убрать и «\», иначе echo -e/printf %b
 # соберёт из него ESC уже после чистки (\033 -> 0x1b = OSC-52, запись в буфер обмена).

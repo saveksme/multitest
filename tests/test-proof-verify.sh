@@ -47,4 +47,16 @@ mt_verify MT-0000-0000-0000 > out 2>&1; rc=$?
 check "код не найден"                        '[ $rc = 1 ] && grep -qF "не найдена" out'
 mt_verify "MT-12" > out 2>&1; rc=$?
 check "кривой код — подсказка"               '[ $rc = 2 ]'
+
+# подмена записи другим валидно подписанным кодом — отказ
+t_respond 200 "$(signed)"
+mt_verify MT-AAAA-BBBB-CCCC > out 2>&1; rc=$?
+check "подмена кода в записи — отказ"        '[ $rc = 1 ] && grep -qF "не совпадает" out'
+
+# отозванный ключ при отсутствии строки start — fail-closed (не принимать!)
+grep -v '^start	' rec.txt > nostart.txt
+openssl dgst -sha256 -sign key.pem -out nostart.sig nostart.txt
+{ cat nostart.txt; printf 'signature%st1%s%s\n' "$T" "$T" "$(openssl base64 -A -in nostart.sig)"; } > nostart_signed.txt
+MT_PROOF_KEYS="t1 $PUB 2026-01-01" mt_verify nostart_signed.txt > out 2>&1; rc=$?
+check "отозванный ключ без даты start — отказ" '[ $rc = 1 ] && grep -qF "отозван" out'
 t_finish

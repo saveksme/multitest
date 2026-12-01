@@ -106,43 +106,79 @@ mt_agent_install > "$T_W/out" 2>&1; rc=$?
 MT_SELF="$0"
 check "служба установлена"               '[ $rc = 0 ] && [ -f "$MT_AGENT_UNIT" ] && grep -q "enable --now multitest-agent" "$T_W/systemctl"'
 check "unit: --agent, 78 без рестарта"   'grep -qx "ExecStart=$MT_AGENT_BIN --agent" "$MT_AGENT_UNIT" && grep -q "^RestartPreventExitStatus=78$" "$MT_AGENT_UNIT"'
-check "unit: SHELL и рабочий каталог"    'grep -q "^Environment=SHELL=/bin/bash HOME=/root" "$MT_AGENT_UNIT" && grep -q "^WorkingDirectory=$MT_AGENT_DIR/work$" "$MT_AGENT_UNIT"'
+check "unit: SHELL и рабочий каталог"    'grep -q "^Environment=SHELL=/bin/bash HOME=$MT_AGENT_DIR/work " "$MT_AGENT_UNIT" && grep -q "^WorkingDirectory=$MT_AGENT_DIR/work$" "$MT_AGENT_UNIT"'
+check "unit: systemd-изоляция"           'grep -qx "ProtectHome=yes" "$MT_AGENT_UNIT" && grep -qx "PrivateTmp=yes" "$MT_AGENT_UNIT" && grep -qx "MemoryMax=1G" "$MT_AGENT_UNIT"'
 check "unit: без Nice/ProtectSystem"     '! grep -qE "^(Nice|IOSchedulingClass|ProtectSystem|UMask)=" "$MT_AGENT_UNIT"'
 
-# 11. upgrade из бота: скачивание из захардкоженного репозитория, замена копии, reexec
+# 11. Без MT_UPDATE_KEYS upgrade не качает (fail-closed), а фоновый таймер выключен по умолчанию
 pair; fresh
 t_respond 200 "ok"                                   # hello
 t_respond 200 "upgrade"                              # poll
-t_respond 200 "$(cat "$T_ROOT/multitest.sh")"        # «новый» скрипт из репозитория
-MT_AGENT_POLLS=1 mt_agent_main > "$T_W/out" 2>&1
-check "upgrade: reexec вызван"             'grep -qx "REEXEC" "$T_W/calls"'
-check "upgrade: копия службы заменена"     'grep -q "run_tspu_check" "$MT_AGENT_BIN"'
-check "upgrade: тянул из REPO_URL скрипта" 'grep -qxF "$REPO_URL" "$T_W/curl/argv.3"'
+MT_UPDATE_KEYS="" MT_AGENT_POLLS=1 mt_agent_main > "$T_W/out" 2>&1
+check "upgrade без ключа: ничего не качает" '! grep -q "REEXEC" "$T_W/calls" 2>/dev/null && [ "$(t_calls)" = 2 ] && grep -q "вручную" "$T_W/out"'
 
-# 12. Слежение за репозиторием: таймер — самообновление между опросами
 pair; fresh
 t_respond 200 "ok"                                   # hello
-t_respond 200 "$(cat "$T_ROOT/multitest.sh")"        # проверка репозитория (итерация 1)
-t_respond 200 "idle"                                 # poll
-t_respond 200 "$(cat "$T_ROOT/multitest.sh")"        # проверка репозитория (итерация 2)
-t_respond 200 "idle"                                 # poll
-MT_REPO_CHECK_EVERY=0 MT_AGENT_POLLS=2 mt_agent_main > "$T_W/out" 2>&1
-check "таймер: два скачивания из REPO_URL" '[ "$(grep -lxF "$REPO_URL" "$T_W"/curl/argv.* | wc -l)" = 2 ]'
-check "таймер: reexec по каждому обновлению" '[ "$(grep -c REEXEC "$T_W/calls")" = 2 ]'
-check "таймер: опросы продолжались"        '[ "$(grep -lx "wait=25" "$T_W"/curl/argv.* | wc -l)" = 2 ]'
-
-# 13. Репозиторий недоступен — строка в журнал, reexec нет, опрос продолжается
-pair; fresh
-t_respond 200 "ok"                                   # hello
-# ответа №2 нет: скачивание падает (поддельный curl отвечает кодом 7)
 t_respond 200 "idle"                                 # poll
 MT_REPO_CHECK_EVERY=0 MT_AGENT_POLLS=1 mt_agent_main > "$T_W/out" 2>&1
-check "репозиторий упал: reexec не было"   '[ ! -e "$T_W/calls" ]'
-check "репозиторий упал: строка в журнал"  'grep -q "проверка обновления не удалась" "$T_W/out"'
-check "репозиторий упал: опрос был"        'grep -qx "wait=25" "$T_W/curl/argv.3"'
+check "фоновый таймер по умолчанию выключен" '[ "$(t_calls)" = 2 ] && ! grep -qF "$REPO_URL" "$T_W"/curl/argv.*'
+
+# 11б. Подписанный upgrade по кнопке из бота работает даже при MT_AUTO_UPDATE=0
+if command -v openssl >/dev/null 2>&1; then
+    openssl ecparam -name prime256v1 -genkey -noout -out "$T_W/upd.key" 2>/dev/null
+    UPUB=$(openssl ec -in "$T_W/upd.key" -pubout -outform DER 2>/dev/null | openssl base64 -A)
+    cp "$T_ROOT/multitest.sh" "$T_W/upd.sh"
+    echo "# signed-release" >> "$T_W/upd.sh"
+    USIG="r1 $(openssl dgst -sha256 -sign "$T_W/upd.key" "$T_W/upd.sh" | openssl base64 -A)"
+
+    # Поддельный скрипт с вредоносным телом НЕ должен выполниться в mt_agent_ok
+    printf '#!/bin/bash\ntouch %s/pwn_upd\necho agent-ok\n' "$T_W" > "$T_W/evil_upd.sh"
+    pair; fresh
+    t_respond 200 "ok"                               # hello
+    t_respond 200 "upgrade"                          # poll
+    t_respond 200 "$(cat "$T_W/evil_upd.sh")"        # подменённый скрипт
+    t_respond 200 "$USIG"                            # подпись от другого файла
+    MT_UPDATE_KEYS="r1 $UPUB" MT_AGENT_POLLS=1 mt_agent_main > "$T_W/out" 2>&1
+    check "подпись: битая подпись отклонена до запуска" '! [ -e "$T_W/pwn_upd" ] && ! [ -e "$T_W/calls" ] && grep -q "подпись обновления не прошла" "$T_W/out"'
+
+    pair; fresh
+    t_respond 200 "ok"                               # hello
+    t_respond 200 "upgrade"                          # poll
+    # Пишем тело напрямую (t_respond добавил бы лишний \n и сломал подпись)
+    cp "$T_W/upd.sh" "$T_W/curl/resp.3.body"; printf '200' > "$T_W/curl/resp.3.code"
+    t_respond 200 "$USIG"                            # .sig
+    MT_UPDATE_KEYS="r1 $UPUB" MT_AGENT_POLLS=1 mt_agent_main > "$T_W/out" 2>&1
+    check "upgrade из бота: reexec вызван"      'grep -qx "REEXEC" "$T_W/calls"'
+    check "upgrade из бота: копия заменена"     'grep -q "signed-release" "$MT_AGENT_BIN"'
+    check "upgrade из бота: тянул REPO_URL и .sig" 'grep -qxF "$REPO_URL" "$T_W/curl/argv.3" && grep -qxF "${REPO_URL}.sig" "$T_W/curl/argv.4"'
+
+    # 12. Слежение за репозиторием при MT_AUTO_UPDATE=1: таймер — самообновление между опросами
+    pair; fresh
+    t_respond 200 "ok"                               # hello
+    cp "$T_W/upd.sh" "$T_W/curl/resp.2.body"; printf '200' > "$T_W/curl/resp.2.code"
+    t_respond 200 "$USIG"                            # .sig (итерация 1)
+    t_respond 200 "idle"                             # poll 1
+    cp "$T_W/upd.sh" "$T_W/curl/resp.5.body"; printf '200' > "$T_W/curl/resp.5.code"
+    t_respond 200 "$USIG"                            # .sig (итерация 2)
+    t_respond 200 "idle"                             # poll 2
+    MT_AUTO_UPDATE=1 MT_UPDATE_KEYS="r1 $UPUB" MT_REPO_CHECK_EVERY=0 MT_AGENT_POLLS=2 mt_agent_main > "$T_W/out" 2>&1
+    check "таймер: два скачивания из REPO_URL" '[ "$(grep -lxF "$REPO_URL" "$T_W"/curl/argv.* | wc -l)" = 2 ]'
+    check "таймер: reexec по каждому обновлению" '[ "$(grep -c REEXEC "$T_W/calls")" = 2 ]'
+    check "таймер: опросы продолжались"        '[ "$(grep -lx "wait=25" "$T_W"/curl/argv.* | wc -l)" = 2 ]'
+
+    # 13. Репозиторий недоступен — строка в журнал, reexec нет, опрос продолжается
+    pair; fresh
+    t_respond 200 "ok"                               # hello (resp.1)
+    # ответа №2 нет: скачивание падает (поддельный curl отвечает кодом 7)
+    printf '200' > "$T_W/curl/resp.3.code"; printf 'idle\n' > "$T_W/curl/resp.3.body"
+    MT_AUTO_UPDATE=1 MT_UPDATE_KEYS="r1 $UPUB" MT_REPO_CHECK_EVERY=0 MT_AGENT_POLLS=1 mt_agent_main > "$T_W/out" 2>&1
+    check "репозиторий упал: reexec не было"   '[ ! -e "$T_W/calls" ]'
+    check "репозиторий упал: строка в журнал"  'grep -q "проверка обновления не удалась" "$T_W/out"'
+    check "репозиторий упал: опрос был"        'grep -qx "wait=25" "$T_W/curl/argv.3"'
+fi
 
 # 14. BBR + Cake: отдельное действие, без запуска тестов и без сводки
-pair; fresh
+pair; fresh; rm -f "$MT_AGENT_DIR/bbr.last"
 t_respond 200 "ok"                                   # start
 t_respond 200 "ok"                                   # done
 mt_agent_job "job Jbbr1111111111111111 bbr_cake" > "$T_W/out" 2>&1
@@ -150,7 +186,13 @@ check "BBR: enable_bbr_cake вызван"        'grep -qx "BBR" "$T_W/calls"'
 check "BBR: type=done отправлен"           'grep -qx "type=done" "$T_W/curl/argv.2"'
 check "BBR: тесты не запускались"          '! grep -q "^CAPTURE" "$T_W/calls"'
 
+# 14б. Повторный BBR сразу подряд — блокируется отдельным bbr.last
+fresh; t_respond 200 "ok"
+mt_agent_job "job Jbbr4444444444444444 bbr_cake" > "$T_W/out" 2>&1
+check "BBR: повтор сразу → local_limit"     '! [ -e "$T_W/calls" ] && grep -qx "reason=local_limit" "$T_W/curl/argv.1"'
+
 # 16. Сразу после BBR идёт обычный тест: BBR не пишет agent.runs и не вызывает лимит
+fresh
 check "BBR: прогона в лимитах нет"          '[ ! -e "$MT_AGENT_DIR/agent.runs" ]'
 t_respond 200 "ok"                                   # start ip_region
 t_respond 200 "ok"                                   # done/render
@@ -159,11 +201,10 @@ check "BBR: следующий тест запустился"      'grep -q "^CA
 check "BBR: local_limit не сработал"        '! grep -q "reason=local_limit" "$T_W"/curl/argv.*'
 
 # 15. Ядро не применило BBR/Cake — failed, а не done
-pair; fresh
+pair; fresh; rm -f "$MT_AGENT_DIR/agent.runs" "$MT_AGENT_DIR/bbr.last"
 STUB_CC=cubic STUB_QD=fq_codel
 t_respond 200 "ok"                                   # start
 t_respond 200 "ok"                                   # failed
-rm -f "$MT_AGENT_DIR/agent.runs"
 mt_agent_job "job Jbbr2222222222222222 bbr_cake" > "$T_W/out" 2>&1
 check "BBR: причина bbr_cake"              'grep -qx "reason=bbr_cake" "$T_W/curl/argv.2"'
 t_finish

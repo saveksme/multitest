@@ -52,7 +52,7 @@ mt_agent_install > "$T_W/out" 2>&1; rc=$?
 check "агент: установлен"                              '[ $rc = 0 ] && grep -q "enable --now multitest-agent" "$T_W/systemctl"'
 check "агент: своя копия и команда multitest"          'same "$MT_AGENT_BIN" "$T_W/new.sh" && same "$MT_CLI_BIN" "$T_W/new.sh" && [ -x "$MT_AGENT_BIN" ]'
 check "unit: копия службы, stdin=null, потолок журнала" 'unit_ok'
-check "unit: SHELL и рабочий каталог"                  'grep -q "^Environment=SHELL=/bin/bash HOME=/root" "$MT_AGENT_UNIT" && grep -qx "WorkingDirectory=$MT_AGENT_DIR/work" "$MT_AGENT_UNIT"'
+check "unit: SHELL и рабочий каталог"                  'grep -q "^Environment=SHELL=/bin/bash HOME=$MT_AGENT_DIR/work " "$MT_AGENT_UNIT" && grep -qx "WorkingDirectory=$MT_AGENT_DIR/work" "$MT_AGENT_UNIT" && grep -qx "ProtectHome=yes" "$MT_AGENT_UNIT" && grep -qx "PrivateTmp=yes" "$MT_AGENT_UNIT"'
 fresh; MT_SELF="$T_W/old.sh"
 mt_agent_install > "$T_W/out" 2>&1; rc=$?
 check "агент из 2.0 — отказ, ничего не записано"       '[ $rc != 0 ] && [ ! -e "$MT_AGENT_UNIT" ] && [ ! -e "$MT_AGENT_BIN" ] && [ ! -e "$T_W/systemctl" ]'

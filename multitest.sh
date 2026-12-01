@@ -39,6 +39,10 @@ MT_BOT_API="${MT_BOT_API:-https://mtbot.sixseven.cam}"
 # Открытые ключи «Подписи Multitest» (ECDSA P-256, SubjectPublicKeyInfo DER в base64):
 # «kid ключ [дата отзыва]». Приватный ключ живёт только на сервере бота.
 MT_PROOF_KEYS="${MT_PROOF_KEYS:-mt1 MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE+jtC/IF2U1nUu4FwZRQHyoK0HFn+Uu6ytOkLZAjJudw+SdLT5yuM4IO4JBhJw0BWJ1VX40ZJL+r7PML6Qes9sQ==}"
+# Открытые ключи подписи обновлений агента (ECDSA P-256, SubjectPublicKeyInfo DER в base64):
+# «kid ключ» (по одному в строке). Приватный ключ хранится офлайн у автора релизов.
+# Без заданного MT_UPDATE_KEYS обновления агента из сети отключены (fail-closed).
+MT_UPDATE_KEYS="${MT_UPDATE_KEYS:-r1 MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE99AOnIMc0+a430UOrr5KO5E2vwbdlStlyfMmDeU97M+0Sng6xRDznuo75w2EP19zcx4MiQtx1pcQxQ8dB8OZ4A==}"
 MT_STATE_DIR="${MT_STATE_DIR:-/etc/multitest}"
 MT_CONF="$MT_STATE_DIR/agent.conf"
 MT_CURL="${MT_CURL:-curl}"         # тесты подменяют curl
@@ -58,7 +62,11 @@ MT_CLI_BIN="${MT_CLI_BIN:-/usr/local/bin/multitest}"
 MT_AGENT_BIN="${MT_AGENT_BIN:-/usr/local/lib/multitest/multitest}"
 MT_SELF="${MT_SELF:-$0}"
 MT_LIM_GAP=300; MT_LIM_DAY=12; MT_LIM_HEAVY=4     # раз в 5 мин, 12 в сутки, тяжёлых 4
-# Как часто агент сам сверяется с репозиторием (секунды, только между прогонами).
+# Фоновое автообновление агента по таймеру: по умолчанию выключено (0).
+# Обновление по кнопке «Обновить агент» из Telegram-бота работает всегда,
+# но принимает только релизы с валидной криптографической подписью (.sig) по MT_UPDATE_KEYS.
+MT_AUTO_UPDATE="${MT_AUTO_UPDATE:-0}"
+# Как часто агент сам сверяется с репозиторием (секунды, только при MT_AUTO_UPDATE=1).
 MT_REPO_CHECK_EVERY="${MT_REPO_CHECK_EVERY:-3600}"
 MT_HEADLESS=0; MT_JOB_ID=""; MT_JOB_DIR=""; MT_TEST_NUM=""
 
@@ -84,8 +92,8 @@ mt_cli_help() {
     echo "Использование: multitest [параметр]"
     echo "  (без параметров)  интерактивное меню (нужен терминал)"
     echo "  --install         установить как команду multitest"
-    echo "  --pair [код]      привязать сервер к Telegram-боту @${MT_BOT_USERNAME}"
-    echo "                    (код mtp_… — из кнопки «Добавить сервер» в боте: без ссылки и QR)"
+    echo "  --pair [код|-]    привязать сервер к Telegram-боту @${MT_BOT_USERNAME}"
+    echo "                    (код mtp_… из «Добавить сервер»; «-» или MT_PAIR_TOKEN — без кода в ps)"
     echo "  --tg-status       привязан ли сервер и есть ли связь с ботом"
     echo "  --unpair          отвязать сервер и удалить ключ"
     echo "  --verify КОД      проверить подпись Multitest (MT-XXXX-XXXX-XXXX или файл записи)"
@@ -372,42 +380,112 @@ install_deps_for() {
 #  Функции тестов
 # ============================================================
 
+mt_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" 2>/dev/null | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 -r "$1" 2>/dev/null | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+# Скачать внешний скрипт во временный файл (0600) по HTTPS, сверить SHA-256 и выполнить.
+# Исключает выполнение недокачанного или подменённого скрипта (pipe-to-bash / компрометация ветки).
+# Использование: mt_run_remote_script <название> <https-url> <sha256> [-- args...]
+mt_run_remote_script() {
+    local name="$1" url="$2" want="$3" tmp got rc=1
+    shift 3
+    [[ "${1:-}" == "--" ]] && shift
+    tmp=$(umask 077; mktemp) || { echo -e "  ${RED}[${name}] Не удалось создать временный файл.${NC}"; return 1; }
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --proto =https --proto-redir =https --connect-timeout 10 --max-time 60 \
+            "$url" -o "$tmp" 2>/dev/null
+    elif command -v wget >/dev/null 2>&1; then
+        wget --https-only --timeout=30 -qO "$tmp" "$url" 2>/dev/null
+    else
+        rm -f "$tmp"
+        echo -e "  ${RED}[${name}] Нужен curl или wget.${NC}"
+        return 1
+    fi
+    if [[ ! -s "$tmp" ]]; then
+        rm -f "$tmp"
+        echo -e "  ${RED}[${name}] Не удалось скачать скрипт (${url}).${NC}"
+        return 1
+    fi
+    got=$(mt_sha256 "$tmp") || got=""
+    if [[ -z "$got" ]]; then
+        rm -f "$tmp"
+        echo -e "  ${RED}[${name}] Нет sha256sum/shasum/openssl — проверка целостности невозможна.${NC}"
+        return 1
+    fi
+    if [[ "$got" != "$want" ]]; then
+        rm -f "$tmp"
+        echo -e "  ${RED}[${name}] ОШИБКА целостности SHA-256 — запуск отменён.${NC}"
+        echo -e "  ${YELLOW}Ожидался: ${want}${NC}"
+        echo -e "  ${YELLOW}Получен:  ${got}${NC}"
+        echo -e "  ${YELLOW}Обновите multitest или проверьте источник скрипта.${NC}"
+        return 1
+    fi
+    bash "$tmp" "$@"
+    rc=$?
+    rm -f "$tmp"
+    return "$rc"
+}
+
 run_ip_region() {
     print_separator "IP Region"
-    check_and_install wget
-    bash <(wget -qO- https://github.com/Davoyan/ipregion/raw/main/ipregion.sh)
+    check_and_install curl
+    mt_run_remote_script "IP Region" \
+        "https://raw.githubusercontent.com/Davoyan/ipregion/e2c6c83bdc90010d13bc5f9c747e3b77fa660791/ipregion.sh" \
+        "17eb73e776f7ab292e30f12223a78c8f25a0ed6808e8204434d122f06e4b4b0e"
 }
 
 run_censorcheck_geoblock() {
     print_separator "Censorcheck — проверка геоблока"
-    check_and_install wget
-    bash <(wget -qO- https://github.com/vernette/censorcheck/raw/master/censorcheck.sh) --mode geoblock
+    check_and_install curl
+    mt_run_remote_script "Censorcheck" \
+        "https://raw.githubusercontent.com/vernette/censorcheck/b8a14ded7d46d65f55d1c62f6d2ee9c869290d9e/censorcheck.sh" \
+        "ee5f705ca900e74496bcde03fa21ca03a05a8641ef2bc8b167c48010f55f4b47" \
+        -- --mode geoblock
 }
 
 run_censorcheck_dpi() {
     print_separator "Censorcheck — DPI (серверы РФ)"
-    check_and_install wget
-    bash <(wget -qO- https://github.com/vernette/censorcheck/raw/master/censorcheck.sh) --mode dpi
+    check_and_install curl
+    mt_run_remote_script "Censorcheck" \
+        "https://raw.githubusercontent.com/vernette/censorcheck/b8a14ded7d46d65f55d1c62f6d2ee9c869290d9e/censorcheck.sh" \
+        "ee5f705ca900e74496bcde03fa21ca03a05a8641ef2bc8b167c48010f55f4b47" \
+        -- --mode dpi
 }
 
 run_censorcheck_tlab() {
     print_separator "Censorcheck — censorcheck.tlab.pw"
-    check_and_install wget
-    wget -qO- https://censorcheck.tlab.pw | bash
+    check_and_install curl
+    mt_run_remote_script "censorcheck.tlab.pw" \
+        "https://censorcheck.tlab.pw/censorcheck.sh" \
+        "6cce44c3c76d1870f235776799d4e56fb4b1b08ba876b2b6cc99ea51256cb480"
 }
 
 run_iperf3_ru() {
     print_separator "iPerf3 — тест до российских серверов"
-    check_and_install wget
+    check_and_install curl
     check_and_install iperf3
     check_and_install jq
-    bash <(wget -qO- https://github.com/itdoginfo/russian-iperf3-servers/raw/main/speedtest.sh)
+    mt_run_remote_script "iPerf3 RU" \
+        "https://raw.githubusercontent.com/itdoginfo/russian-iperf3-servers/02d70c297caef09f3c0d07a7422ca80389e24910/speedtest.sh" \
+        "068d37703beab0ec7e44a24ed45f6e911af51511ea6476a85add7250fab3d3dc"
 }
 
 run_yabs() {
     print_separator "YABS — бенчмарк сервера"
     check_and_install curl
-    curl -sL https://yabs.sh | bash -s -- -4
+    mt_run_remote_script "YABS" \
+        "https://raw.githubusercontent.com/masonr/yet-another-bench-script/77af031702958e401040332b42da9068836e998e/yabs.sh" \
+        "dd6414ad37460cb6c872a15c79e09dd52cf7fc7f417f664dfba6473b775debf1" \
+        -- -4
 }
 
 run_ip_check_place() {
@@ -415,13 +493,18 @@ run_ip_check_place() {
     check_and_install curl
     # -E: английский + полный прогон без меню; -n: не ставить зависимости молча;
     # </dev/null: под псевдо-TTY от `script` тулза иначе может зависнуть на read
-    bash <(curl -Ls https://IP.Check.Place) -E -n </dev/null
+    mt_run_remote_script "IP Check Place" \
+        "https://raw.githubusercontent.com/xykt/IPQuality/625a7750e34ab10f5f70c9f806e654f6d066ad9a/ip.sh" \
+        "5dd9e105cbf39bcbcf4143339ae9c2a6335a123690135097847e8b39b9c2a8ea" \
+        -- -E -n </dev/null
 }
 
 run_bench_sh() {
     print_separator "bench.sh — параметры сервера и скорость"
-    check_and_install wget
-    wget -qO- https://bench.sh | bash
+    check_and_install curl
+    mt_run_remote_script "bench.sh" \
+        "https://raw.githubusercontent.com/teddysun/across/fdb40962837b2e24bc94b87c2b1786ad2308489a/bench.sh" \
+        "fbc7d7ec27f59939ba798f456ed3d31931c6d3d4604a63e6d563b19a4974ae04"
 }
 
 run_ip_quality() {
@@ -429,7 +512,10 @@ run_ip_quality() {
     check_and_install curl
     # БЫЛО -EI: флаг -I = интерактивное меню, которое зависало под `script`.
     # -E -n + </dev/null — полный отчёт без меню и без запросов ввода.
-    bash <(curl -Ls https://IP.Check.Place) -E -n </dev/null
+    mt_run_remote_script "IPQuality" \
+        "https://raw.githubusercontent.com/xykt/IPQuality/625a7750e34ab10f5f70c9f806e654f6d066ad9a/ip.sh" \
+        "5dd9e105cbf39bcbcf4143339ae9c2a6335a123690135097847e8b39b9c2a8ea" \
+        -- -E -n </dev/null
 }
 
 run_sysbench_cpu() {
@@ -452,9 +538,9 @@ run_ping_map() {
     # Именно -4: без него curl на dual-stack идёт по IPv6, и узлы без IPv6 (РФ,
     # соседи) отвечали бы «нет ответа» вместо пинга до самого сервера.
     local ip
-    ip=$(curl -s4 --max-time 6 https://ifconfig.me 2>/dev/null)
-    [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || ip=$(curl -s4 --max-time 6 https://api.ipify.org 2>/dev/null)
-    [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || ip=""
+    ip=$(curl -s4 --proto =https --proto-redir =https --max-time 6 https://ifconfig.me 2>/dev/null)
+    mt_match '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' "$ip" || ip=$(curl -s4 --proto =https --proto-redir =https --max-time 6 https://api.ipify.org 2>/dev/null)
+    mt_match '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' "$ip" || ip=""
     if [[ -z "$ip" ]]; then
         echo -e "  ${RED}[CH] ОШИБКА: не удалось определить внешний IPv4-адрес сервера.${NC}"
         return 1
@@ -492,9 +578,9 @@ run_ping_map() {
     local url="https://check-host.net/check-ping?host=${ip}" n
     for n in "${ch_nodes[@]}"; do url+="&node=${n}.node.check-host.net"; done
     local resp rid
-    resp=$(curl -s --max-time 20 -H "Accept: application/json" "$url" 2>/dev/null)
+    resp=$(curl -s --proto =https --proto-redir =https --max-time 20 -H "Accept: application/json" "$url" 2>/dev/null)
     rid=$(printf '%s' "$resp" | sed -nE 's/.*"request_id"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -1)
-    if [[ -z "$rid" ]]; then
+    if [[ -z "$rid" ]] || ! mt_match '^[A-Za-z0-9_-]{1,64}$' "$rid"; then
         echo -e "  ${RED}[CH] ОШИБКА: API check-host.net недоступен или вернул неожиданный ответ.${NC}"
         return 1
     fi
@@ -505,7 +591,7 @@ run_ping_map() {
     echo -ne "  Опрашиваем узлы check-host.net..."
     for a in $(seq 1 18); do
         sleep 5
-        res=$(curl -s --max-time 15 -H "Accept: application/json" \
+        res=$(curl -sg --proto =https --proto-redir =https --max-time 15 -H "Accept: application/json" \
               "https://check-host.net/check-result/${rid}" 2>/dev/null)
         [[ -z "$res" ]] && continue
         nulls=$(printf '%s' "$res" | grep -oE '"[a-z]+[0-9]+\.node\.check-host\.net"[[:space:]]*:[[:space:]]*null' | wc -l)
@@ -614,7 +700,7 @@ run_ping_map() {
     else
         printf "  Узлы с потерями: %d/%d (%s)\n" "$n_loss_cnt" "$answered" "$n_loss_names"
     fi
-    printf "  Отчёт: %s\n" "$report"
+    printf "  Отчёт: %s\n" "$(mt_clean "$report")"
 }
 
 # ТСПУ: виден ли SSH-порт этого сервера с площадок провайдеров РФ — так заметна
@@ -906,10 +992,15 @@ mt_headless_init() {
 # исказят друг друга и столкнутся на блокировке пакетного менеджера. fd 9 держим до
 # конца прогона; flock нет — работаем без блокировки. 1 — занято.
 mt_run_lock() {
-    local f="${MT_LOCK_FILE:-}"
+    local f="${MT_LOCK_FILE:-}" d
     if [[ -z "$f" ]]; then
-        f=/run/multitest.lock
-        [[ -d /run && -w /run ]] || f="${TMPDIR:-/tmp}/multitest.lock"
+        if [[ -d /run && -w /run ]]; then
+            f=/run/multitest.lock
+        else
+            d="${XDG_RUNTIME_DIR:-${HOME:-/tmp}/.cache}/multitest"
+            ( umask 077; mkdir -p "$d" && chmod 700 "$d" ) 2>/dev/null || return 0
+            f="$d/multitest.lock"
+        fi
     fi
     command -v flock >/dev/null 2>&1 || return 0
     { exec 9>"$f"; } 2>/dev/null || return 0
@@ -1605,6 +1696,26 @@ mt_tg_pair() {
     if ! mt_tg_configured; then
         echo -e "  ${YELLOW}Telegram-бот ещё не настроен в этой версии скрипта.${NC}"; return 1
     fi
+    if [[ "$join" == "-" ]]; then
+        join=""
+        if [[ ! -t 0 ]]; then
+            IFS= read -r join || true
+            join=${join%$'\r'}
+        elif ( exec 8<"$MT_TTY" ) 2>/dev/null; then
+            exec 8<"$MT_TTY"
+            printf '  Вставьте код mtp_… из бота (ввод скрыт): '
+            IFS= read -rs join <&8 || true
+            echo
+            exec 8<&-
+            join=${join%$'\r'}
+        fi
+        if [[ -z "$join" ]]; then
+            echo -e "  ${YELLOW}Код привязки не получен. Передайте mtp_… через stdin или MT_PAIR_TOKEN.${NC}"; return 1
+        fi
+    elif [[ -z "$join" && -n "${MT_PAIR_TOKEN:-}" ]]; then
+        join="$MT_PAIR_TOKEN"
+        unset MT_PAIR_TOKEN
+    fi
     if [[ -n "$join" ]] && ! mt_match '^mtp_[A-Za-z0-9]{24}$' "$join"; then
         echo -e "  ${YELLOW}Это не код из бота. Скопируйте команду заново: в боте «Добавить сервер».${NC}"; return 1
     fi
@@ -1961,15 +2072,36 @@ mt_agent_job() {
     MT_AGENT_SEEN="$(printf '%s\n' $MT_AGENT_SEEN | tail -n 19 | tr '\n' ' ')$jid"
     MT_JOB_ID="$jid"
     if [[ "$spec" == bbr_cake ]]; then
-        # Системное действие, не тест: лимиты и agent.runs не трогаем, чтобы сразу после
-        # включения BBR можно было запустить любой тест. Завершаем done без альбома.
-        mkdir -p "$MT_AGENT_DIR/runs" 2>/dev/null
-        if ! MT_JOB_DIR=$(mktemp -d "$MT_AGENT_DIR/runs/job-XXXXXX" 2>/dev/null); then
+        # Системное действие, не тест: agent.runs не трогаем, чтобы сразу после включения BBR
+        # можно было запустить любой тест. Защита от частых повторов — отдельный штамп bbr.last
+        # и общая блокировка mt_run_lock. Завершаем done без альбома.
+        printf -v now '%(%s)T' -1
+        local bbr_ts="" bbr_wait=0
+        if [[ -r "$MT_AGENT_DIR/bbr.last" ]]; then
+            IFS= read -r bbr_ts < "$MT_AGENT_DIR/bbr.last"
+            if mt_match '^[0-9]{1,12}$' "$bbr_ts"; then
+                if (( bbr_ts > now )); then
+                    bbr_wait=$MT_LIM_GAP
+                elif (( now - bbr_ts < MT_LIM_GAP )); then
+                    bbr_wait=$(( MT_LIM_GAP - (now - bbr_ts) ))
+                fi
+            fi
+        fi
+        if (( bbr_wait > 0 )); then
+            echo "агент: лимит BBR + Cake — следующий через ${bbr_wait} c"
+            mt_job_event failed "reason=local_limit" "wait=$bbr_wait"; MT_JOB_ID=""; return 1
+        fi
+        if ! mt_run_lock; then
+            echo "агент: уже идёт другой прогон — пропускаю BBR + Cake"
+            mt_job_event failed "reason=busy"; MT_JOB_ID=""; return 1
+        fi
+        ( umask 077; mkdir -p "$MT_AGENT_DIR/runs" && chmod 700 "$MT_AGENT_DIR" "$MT_AGENT_DIR/runs" ) 2>/dev/null
+        if ! MT_JOB_DIR=$(umask 077; mktemp -d "$MT_AGENT_DIR/runs/job-XXXXXX" 2>/dev/null); then
+            exec 9>&-
             mt_job_event failed "reason=no_dir"; MT_JOB_ID=""; MT_JOB_DIR=""; return 1
         fi
         echo "агент: задание $jid — BBR + Cake"
         mt_job_event start "n=1"
-        printf -v now '%(%s)T' -1
         deadline=$(( now + 600 ))
         mt_agent_watchdog "$deadline" &
         wpid=$!
@@ -1979,6 +2111,8 @@ mt_agent_job() {
         qd=$(sysctl -n net.core.default_qdisc 2>/dev/null)
         : > "$MT_JOB_DIR/done"
         kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null
+        exec 9>&-
+        printf '%s\n' "$now" > "$MT_AGENT_DIR/bbr.last" 2>/dev/null
         if [[ "$cc" == "bbr" && "$qd" == "cake" ]]; then
             mt_job_event done
         else
@@ -2052,36 +2186,43 @@ mt_agent_main() {
         }
         rm -f "$tmp"
     fi
-    mkdir -p "$MT_AGENT_DIR/runs" "$MT_AGENT_DIR/work" 2>/dev/null
-    cd "$MT_AGENT_DIR/work" 2>/dev/null || cd /tmp || return 1
-    tmp=$(mktemp) || return 1
+    ( umask 077; mkdir -p "$MT_AGENT_DIR/runs" "$MT_AGENT_DIR/work" && chmod 700 "$MT_AGENT_DIR" "$MT_AGENT_DIR/runs" "$MT_AGENT_DIR/work" ) 2>/dev/null
+    cd "$MT_AGENT_DIR/work" 2>/dev/null || { echo "агент: не удалось открыть $MT_AGENT_DIR/work"; return 1; }
+    tmp=$(umask 077; mktemp) || return 1
     echo "агент: запущен, бот @${MT_BOT}"
     mt_agent_hello 1 >/dev/null
-    [[ "$MT_RESP_V" == revoked ]] && { echo "агент: сервер отвязан в боте — удаляю ключ и службу"; mt_agent_selfremove; return 78; }
-    # Слежение за репозиторием: первая проверка в первые 2 минуты после старта (сходимость
-    # после ручного обновления или рестарта службы), дальше — раз в MT_REPO_CHECK_EVERY.
-    local repo_next=$(( SECONDS + (MT_REPO_CHECK_EVERY < 120 ? MT_REPO_CHECK_EVERY : 120) )) urc=0
+    [[ "$MT_RESP_V" == revoked ]] && { echo "агент: сервер отвязан в боте — удаляю ключ и службу"; rm -f "$tmp"; mt_agent_selfremove; return 78; }
+    # Слежение за репозиторием: только если явно включено (MT_AUTO_UPDATE=1) и задан открытый
+    # ключ проверки подписи MT_UPDATE_KEYS. Без подписи код из сети агент не исполняет.
+    local repo_next=$(( SECONDS + (MT_REPO_CHECK_EVERY < 120 ? MT_REPO_CHECK_EVERY : 120) )) urc=0 t0=0
     while :; do
         if [[ -n "${MT_AGENT_POLLS:-}" ]]; then        # для тестов: ограничить число опросов
             (( polls++ >= MT_AGENT_POLLS )) && break
         fi
         # Проверка репозитория — только в этой точке цикла: здесь заданий не идёт.
-        if (( SECONDS >= repo_next )); then
+        if [[ "$MT_AUTO_UPDATE" == 1 && -n "$MT_UPDATE_KEYS" ]] && (( SECONDS >= repo_next )); then
             repo_next=$(( SECONDS + MT_REPO_CHECK_EVERY ))
             mt_agent_selfupdate; urc=$?
             (( urc == 2 )) && echo "агент: проверка обновления не удалась — следующая через час"
         fi
+        t0=$SECONDS
         code=$(MT_API_MAXTIME=60 mt_api GET /v1/agent/poll "$tmp" --data-urlencode "wait=25")
         mt_resp "$tmp"
         case "$code:$MT_RESP_V" in
             200:job)     backoff=5; mt_agent_job "$MT_RESP" ;;
-            200:idle)    backoff=5 ;;
+            200:idle)    backoff=5
+                         (( SECONDS - t0 < 2 )) && sleep 2 ;;
             200:revoked) echo "агент: сервер отвязан в боте — удаляю ключ и службу"
                          rm -f "$tmp"; mt_agent_selfremove; return 78 ;;
-            200:upgrade) echo "агент: бот просит обновить multitest"
-                         mt_agent_selfupdate; urc=$?
-                         (( urc == 1 )) && echo "агент: репозиторий уже свежий — продолжаю"
-                         (( urc == 2 )) && { echo "агент: обновление не удалось — повтор через час"; sleep 3600; } ;;
+            200:upgrade) if [[ -z "$MT_UPDATE_KEYS" ]]; then
+                             echo "агент: бот сообщил об обновлении — обновите вручную (multitest --install)"
+                             sleep 300
+                         else
+                             echo "агент: бот просит обновить multitest"
+                             mt_agent_selfupdate; urc=$?
+                             (( urc == 1 )) && { echo "агент: репозиторий уже свежий — продолжаю"; sleep 300; }
+                             (( urc == 2 )) && { echo "агент: обновление не удалось — повтор через час"; sleep 3600; }
+                         fi ;;
             *)           echo "агент: бот недоступен (HTTP $(mt_clean "${code:0:3}")) — повтор через ${backoff} c"
                          sleep $(( backoff + RANDOM % 5 ))
                          backoff=$(( backoff * 2 )); (( backoff > 21600 )) && backoff=21600 ;;
@@ -2106,14 +2247,28 @@ mt_agent_ok() {
 # Этот скрипт во временный файл -> путь: запущен файлом — копия себя, через bash <(curl …) — REPO_URL
 mt_candidate() {
     local tmp
-    tmp=$(mktemp) || return 1
+    tmp=$(umask 077; mktemp) || return 1
     if [[ -f "$MT_SELF" && -r "$MT_SELF" ]]; then
         cp "$MT_SELF" "$tmp" 2>/dev/null && { printf '%s' "$tmp"; return 0; }
     elif command -v "$MT_CURL" >/dev/null 2>&1; then
         "$MT_CURL" -fsSL --proto =https --proto-redir =https --connect-timeout 10 --max-time 60 \
             "$REPO_URL" -o "$tmp" 2>/dev/null && { printf '%s' "$tmp"; return 0; }
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$tmp" "$REPO_URL" 2>/dev/null && { printf '%s' "$tmp"; return 0; }
+        wget --https-only --timeout=30 -qO "$tmp" "$REPO_URL" 2>/dev/null && { printf '%s' "$tmp"; return 0; }
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+# Скачать файл по заданному HTTPS-адресу во временный файл (0600) -> путь.
+mt_repo_download_url() {
+    local url="$1" tmp
+    tmp=$(umask 077; mktemp) || return 1
+    if command -v "$MT_CURL" >/dev/null 2>&1; then
+        "$MT_CURL" -fsSL --proto =https --proto-redir =https --connect-timeout 10 --max-time 60 \
+            "$url" -o "$tmp" 2>/dev/null && [[ -s "$tmp" ]] && { printf '%s' "$tmp"; return 0; }
+    elif command -v wget >/dev/null 2>&1; then
+        wget --https-only --timeout=30 -qO "$tmp" "$url" 2>/dev/null && [[ -s "$tmp" ]] && { printf '%s' "$tmp"; return 0; }
     fi
     rm -f "$tmp"
     return 1
@@ -2122,29 +2277,59 @@ mt_candidate() {
 # Скрипт из репозитория во временный файл -> путь. В отличие от mt_candidate всегда тянет
 # REPO_URL: самообновлению нельзя копировать самого себя. Адрес зашит здесь, в скрипте, —
 # извне (ботом, заданием) он не подменяется.
-mt_repo_download() {
-    local tmp
-    tmp=$(mktemp) || return 1
-    if command -v "$MT_CURL" >/dev/null 2>&1; then
-        "$MT_CURL" -fsSL --proto =https --proto-redir =https --connect-timeout 10 --max-time 60 \
-            "$REPO_URL" -o "$tmp" 2>/dev/null && [[ -s "$tmp" ]] && { printf '%s' "$tmp"; return 0; }
-    elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$tmp" "$REPO_URL" 2>/dev/null && [[ -s "$tmp" ]] && { printf '%s' "$tmp"; return 0; }
+mt_repo_download() { mt_repo_download_url "$REPO_URL"; }
+
+# Проверка откреплённой ECDSA P-256 подписи обновления (<файл> <файл-.sig>).
+# Формат .sig: одна строка «<kid> <base64-DER-подпись>». Без MT_UPDATE_KEYS или openssl — отказ.
+mt_verify_update_sig() {
+    local file="$1" sig_file="$2" skid="" sig="" kid="" key="" found="" d rc=1
+    [[ -n "$MT_UPDATE_KEYS" && -s "$file" && -s "$sig_file" ]] || return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+    IFS=' ' read -r skid sig _ < "$sig_file"
+    sig=${sig%$'\r'}
+    mt_match '^[A-Za-z0-9._-]{1,32}$' "$skid" || return 1
+    mt_match '^[A-Za-z0-9+/=]{16,200}$' "$sig" || return 1
+    while read -r kid key _; do
+        [[ "$kid" == "$skid" && -n "$key" ]] || continue
+        found="$key"; break
+    done <<< "$MT_UPDATE_KEYS"
+    [[ -n "$found" ]] || return 1
+    d=$(umask 077; mktemp -d) || return 1
+    if printf '%s' "$sig" | openssl base64 -d -A > "$d/sig.der" 2>/dev/null \
+        && printf '%s' "$found" | openssl base64 -d -A > "$d/key.der" 2>/dev/null \
+        && openssl pkey -pubin -inform DER -in "$d/key.der" -out "$d/key.pem" 2>/dev/null \
+        && openssl dgst -sha256 -verify "$d/key.pem" -signature "$d/sig.der" "$file" >/dev/null 2>&1; then
+        rc=0
     fi
-    rm -f "$tmp"
-    return 1
+    rm -rf "$d"
+    return "$rc"
 }
 
-# Самообновление агента из репозитория: скачать, проверить кандидата (mt_agent_ok), заменить
-# копию службы и уйти в неё перезапуском. 0 — обновились (в проде не возвращается: exec),
-# 1 — репозиторий без изменений, 2 — скачать/проверить/заменить не вышло.
+# Самообновление агента из репозитория: скачать, проверить откреплённую подпись (.sig) ДО
+# запуска кандидата (mt_agent_ok), заменить копию службы и перезапуститься.
+# 0 — обновились (в проде не возвращается: exec), 1 — без изменений, 2 — ошибка, 3 — выключено.
 mt_agent_selfupdate() {
-    local upd
+    local upd sig h_new h_cur
+    [[ -n "$MT_UPDATE_KEYS" ]] || return 3
     upd=$(mt_repo_download) || return 2
-    if [[ -f "$MT_SELF" && -s "$MT_SELF" ]] \
-        && [[ "$(cksum < "$upd" 2>/dev/null)" == "$(cksum < "$MT_SELF" 2>/dev/null)" ]]; then
-        rm -f "$upd"; return 1
+    if [[ -f "$MT_SELF" && -s "$MT_SELF" ]]; then
+        h_new=$(mt_sha256 "$upd") || h_new=""
+        h_cur=$(mt_sha256 "$MT_SELF") || h_cur=""
+        if [[ -n "$h_new" && "$h_new" == "$h_cur" ]]; then
+            rm -f "$upd"; return 1
+        fi
     fi
+    if ! sig=$(mt_repo_download_url "${REPO_URL}.sig"); then
+        rm -f "$upd"
+        echo "агент: не найдена подпись обновления (${REPO_URL}.sig) — отклонено"
+        return 2
+    fi
+    if ! mt_verify_update_sig "$upd" "$sig"; then
+        rm -f "$upd" "$sig"
+        echo "агент: подпись обновления не прошла проверку — отклонено"
+        return 2
+    fi
+    rm -f "$sig"
     if mt_agent_ok "$upd" && mt_agent_refresh "$upd"; then
         rm -f "$upd"
         echo "агент: скрипт обновлён из репозитория — перезапускаюсь"
@@ -2183,8 +2368,17 @@ RestartPreventExitStatus=78
 # bench.sh и YABS пишут тестовые файлы в текущий каталог, а под systemd это /
 WorkingDirectory=$MT_AGENT_DIR/work
 # SHELL обязателен: иначе script -c идёт через /bin/sh (dash), и тесты теряют функции
-Environment=SHELL=/bin/bash HOME=/root TERM=xterm-256color
+Environment=SHELL=/bin/bash HOME=$MT_AGENT_DIR/work TERM=xterm-256color
 StandardInput=null
+# Изоляция без искажения бенчмарков и без блокировки apt/sysctl (BBR)
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+TasksMax=256
+MemoryMax=1G
 # В журнал — только короткие строки агента: вывод тестов идёт в файлы прогона (в нём полные
 # IP). Потолок на случай поломки — 1000 строк за 30 с, лишнее journald отбросит.
 StandardOutput=journal
@@ -2200,7 +2394,7 @@ EOF
 # Служба — на проверенный (mt_agent_ok) скрипт <файл>: копия службы, свежий unit, daemon-reload
 mt_agent_refresh() {
     mt_put "$1" "$MT_AGENT_BIN" || return 1
-    mkdir -p "$MT_AGENT_DIR/work" "$MT_AGENT_DIR/runs" 2>/dev/null
+    ( umask 077; mkdir -p "$MT_AGENT_DIR/work" "$MT_AGENT_DIR/runs" && chmod 700 "$MT_AGENT_DIR" "$MT_AGENT_DIR/work" "$MT_AGENT_DIR/runs" ) 2>/dev/null
     if ! { mt_agent_unit > "$MT_AGENT_UNIT.new.$$" && mv -f "$MT_AGENT_UNIT.new.$$" "$MT_AGENT_UNIT"; }; then
         rm -f "$MT_AGENT_UNIT.new.$$"; return 1
     fi
@@ -2258,9 +2452,11 @@ mt_agent_install() {
 # Обычное обновление (новая версия в /usr/local/bin) догоняет службу при запуске меню: копия
 # службы становится этой же версией. Только из /usr/local/bin/multitest и только при службе.
 mt_agent_sync() {
-    local tmp
+    local tmp h_self h_bin
     mt_agent_installed && [[ "$MT_SELF" -ef "$MT_CLI_BIN" && -w "${MT_AGENT_UNIT%/*}" ]] || return 0
-    if [[ -f "$MT_AGENT_BIN" && "$(cksum < "$MT_SELF")" == "$(cksum < "$MT_AGENT_BIN")" \
+    h_self=$(mt_sha256 "$MT_SELF") || h_self=""
+    h_bin=$(mt_sha256 "$MT_AGENT_BIN") || h_bin=""
+    if [[ -f "$MT_AGENT_BIN" && -n "$h_self" && "$h_self" == "$h_bin" \
         && "$(mt_agent_unit)" == "$(cat "$MT_AGENT_UNIT" 2>/dev/null)" ]]; then
         return 0
     fi
@@ -2317,7 +2513,8 @@ mt_agent_terms() {
     echo -e "  Сводки мультитеста будут приходить в Telegram, а служба multitest-agent — брать у бота"
     echo -e "  задания и запускать ${BOLD}только${NC} тесты Multitest: не чаще раза в $(( MT_LIM_GAP / 60 )) мин, до ${MT_LIM_DAY} прогонов"
     echo -e "  в сутки, тяжёлых (YABS, iPerf3, bench.sh) — до ${MT_LIM_HEAVY}. Кроме тестов служба может ${BOLD}исключительно${NC}"
-    echo -e "  включить BBR + Cake — по кнопке и подтверждению в боте; больше ничего в системе она не меняет"
+    echo -e "  включить BBR + Cake и обновить сам скрипт по кнопке в боте (только с проверкой цифровой"
+    echo -e "  подписи релиза; фоновое автообновление выключено). Больше ничего в системе она не меняет"
     echo -e "  (тесты лишь ставят нужные им пакеты, как при ручном запуске). Почему это безопасно — /security"
     echo -e "  в боте. Выключить: multitest → Утилиты → Telegram-бот."
 }
@@ -2355,7 +2552,7 @@ capture_test() {
     # там не живёт. Ключ сервера не экспортируем: в окружении сторонних тестов ему не место.
     export MT_BOT_API MT_API MT_CURL MT_UA MT_SUM_CTRL
     export -f print_separator check_and_install install_package detect_pkg_manager mt_api spin_run
-    export -f mt_clean mt_resp_body
+    export -f mt_clean mt_resp_body mt_sha256 mt_run_remote_script mt_match
     export -f "${MT_CAT_FUNCS[@]}"
 
     if [[ "$SCRIPT_CAPTURE" == "util" && -n "${MT_JOB_DIR:-}" && -n "${MT_TEST_NUM:-}" ]]; then
@@ -2518,14 +2715,23 @@ ensure_rsvg() {
 # (магия 00 01 00 00): CDN на ошибке отдаёт HTML со статусом 200, а битый файл
 # в fontconfig ломает подбор молча — в картинке просто поедут метрики.
 mt_fetch_ttf() {
-    local url="$1" dst="$2"
+    local url="$1" dst="$2" want="${3:-}" got
     if command -v curl &>/dev/null; then
-        curl -fsSL --max-time 30 "$url" -o "$dst" 2>/dev/null
+        curl -fsSL --proto =https --proto-redir =https --connect-timeout 10 --max-time 30 \
+            "$url" -o "$dst" 2>/dev/null
+    elif command -v wget &>/dev/null; then
+        wget --https-only --timeout=30 -qO "$dst" "$url" 2>/dev/null
     else
-        wget -qO "$dst" "$url" 2>/dev/null
+        return 1
     fi
-    [[ -s "$dst" ]] && [[ "$(head -c4 "$dst" 2>/dev/null | od -An -tx1 | tr -d ' \n')" == "00010000" ]] && return 0
-    rm -f "$dst"; return 1
+    [[ -s "$dst" ]] && [[ "$(head -c4 "$dst" 2>/dev/null | od -An -tx1 | tr -d ' \n')" == "00010000" ]] || { rm -f "$dst"; return 1; }
+    if [[ -n "$want" ]]; then
+        got=$(mt_sha256 "$dst") || got=""
+        if [[ "$got" != "$want" ]]; then
+            rm -f "$dst"; return 1
+        fi
+    fi
+    return 0
 }
 
 # Каталог для шрифта: системный, если пускают, иначе пользовательский —
@@ -2554,18 +2760,34 @@ ensure_fonts() {
         echo -e "${YELLOW}Загружаю шрифт Onest для сводки...${NC}"
         local fdir css w u got=0
         local -a pkg=( [400]=400Regular [500]=500Medium [600]=600SemiBold [700]=700Bold [800]=800ExtraBold [900]=900Black )
+        local -A sha=(
+            [400]=f458233e46d263854831b6602ccb3d1d41c1b05bdf9ce1dbeabcafbd6967e5d3
+            [500]=7f4df8b6c91aa53bf5ccea5616e211327dce372f038f437be9da6fb1c820bbd1
+            [600]=98d4fee310b653cd82d56422a9a485ba497aa19d18c6e46c9371bc31d822c248
+            [700]=0cdd13c9a77421d88993abefc20eb90a6f9bee6d8df76480bccbd3571ad5dd59
+            [800]=ebd5f96376fd79ec5df39597fffb1a8feec706dafc238364baa179d6da4ba5a9
+            [900]=3c0f684b911469fe47138d099740f497f26408911d4d5b8f46dd598670c983da
+        )
         fdir=$(mt_font_dir onest)
         if [[ -n "$fdir" ]]; then
-            css=$(curl -fsSL --max-time 20 'https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700;800;900' 2>/dev/null)
-            while read -r w u; do
-                [[ -n "$u" ]] && mt_fetch_ttf "$u" "$fdir/Onest-$w.ttf" && got=$((got+1))
-            done < <(printf '%s\n' "$css" | awk '/font-weight/ { w = $2; gsub(/;/, "", w) }
-                /src: url/ && match($0, /https:[^)]+\.ttf/) { print w, substr($0, RSTART, RLENGTH) }')
+            # Сначала закреплённая версия @expo-google-fonts/onest@0.4.2 со сверкой SHA-256
             for w in 400 500 600 700 800 900; do
                 [[ -s "$fdir/Onest-$w.ttf" ]] && continue
-                mt_fetch_ttf "https://cdn.jsdelivr.net/npm/@expo-google-fonts/onest/${pkg[w]}/Onest_${pkg[w]}.ttf" \
-                    "$fdir/Onest-$w.ttf" && got=$((got+1))
+                mt_fetch_ttf "https://cdn.jsdelivr.net/npm/@expo-google-fonts/onest@0.4.2/${pkg[w]}/Onest_${pkg[w]}.ttf" \
+                    "$fdir/Onest-$w.ttf" "${sha[$w]}" && got=$((got+1))
             done
+            # Запасной источник — Google Fonts API (только веса 400..900 и хост fonts.gstatic.com)
+            if (( got < 6 )); then
+                css=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 10 --max-time 20 \
+                    'https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700;800;900' 2>/dev/null)
+                while read -r w u; do
+                    mt_match '^(400|500|600|700|800|900)$' "$w" || continue
+                    [[ "$u" == https://fonts.gstatic.com/*.ttf ]] || continue
+                    [[ -s "$fdir/Onest-$w.ttf" ]] && continue
+                    mt_fetch_ttf "$u" "$fdir/Onest-$w.ttf" && got=$((got+1))
+                done < <(printf '%s\n' "$css" | awk '/font-weight/ { w = $2; gsub(/;/, "", w) }
+                    /src: url/ && match($0, /https:[^)]+\.ttf/) { print w, substr($0, RSTART, RLENGTH) }')
+            fi
         fi
         (( got > 0 )) || echo -e "${YELLOW}Onest недоступен — использую запасной шрифт.${NC}"
     fi
@@ -3387,7 +3609,12 @@ sv() { SVG_BODY+="$1"$'\n'; }
 # Экранирование для SVG без форка -> XE. Замену берём в кавычки: в bash 5.2
 # (patsub_replacement) голый & в замене означает «найденный текст».
 xesc() {
-    local s="$1" q="'"
+    local s="$1" q="'" LC_ALL=C
+    s=${s//[$'\r\n\t\x1f']/ }
+    s=${s//[$MT_SUM_CTRL]/}
+    s=${s//$'\xe2\x80'[$'\x8e\x8f\xaa\xab\xac\xad\xae']/}
+    s=${s//$'\xe2\x81'[$'\xa6\xa7\xa8\xa9']/}
+    s=${s//$'\xd8\x9c'/}
     s=${s//&/"&amp;"}; s=${s//</"&lt;"}; s=${s//>/"&gt;"}; s=${s//\"/"&quot;"}; s=${s//"$q"/"&apos;"}
     XE="$s"
 }
@@ -3582,7 +3809,7 @@ sv_mark() {
 mt_flag() {
     local cc="${1,,}" x=$2 y=$3 d=$4
     [[ "$cc" == "uk" ]] && cc="gb"
-    if [[ "$cc" =~ ^[a-z]{2}$ ]] && { [[ -n "${MT_FLAG[$cc]:-}" ]] || mt_flag_fetch "$cc"; }; then
+    if mt_match '^[a-z]{2}$' "$cc" && { [[ -n "${MT_FLAG[$cc]:-}" ]] || mt_flag_fetch "$cc"; }; then
         MT_FLAG_USED[$cc]=1
         fdiv "$d" 512
         sv "<use href=\"#fl-$cc\" xlink:href=\"#fl-$cc\" transform=\"translate($x $y) scale($FD)\"/>"
@@ -3599,17 +3826,25 @@ mt_flag() {
 # Всё, что вставляется в картинку как есть, не должно нести <image>, <text>
 # или внешних href — иначе — монограмма.
 mt_flag_fetch() {
-    local cc="$1" svg inner chk
+    local cc="$1" svg inner chk low g_open g_close
     [[ "${MT_FLAG_FETCH:-1}" == "1" && -z "${MT_FLAG_MISS[$cc]:-}" ]] || return 1
+    mt_match '^[a-z]{2}$' "$cc" || return 1
     MT_FLAG_MISS[$cc]=1
     command -v curl &>/dev/null || return 1
-    svg=$(curl -fsSL --max-time 5 "https://cdn.jsdelivr.net/npm/circle-flags@2.8.3/flags/${cc}.svg" 2>/dev/null) || return 1
+    svg=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 5 --max-time 5 \
+        "https://cdn.jsdelivr.net/npm/circle-flags@2.8.3/flags/${cc}.svg" 2>/dev/null) || return 1
+    (( ${#svg} <= 32768 )) || return 1
     [[ "$svg" == "<svg"*'<g mask="url(#a)">'*"</g></svg>"* ]] || return 1
     inner="${svg#*<g mask=\"url(#a)\">}"; inner="${inner%</g></svg>*}"
     [[ -n "$inner" ]] || return 1
-    chk="${inner//<path /}"; chk="${chk//<circle /}"; chk="${chk//<rect /}"; chk="${chk//<ellipse /}"
+    low="${inner,,}"
+    chk="${low//<path /}"; chk="${chk//<circle /}"; chk="${chk//<rect /}"; chk="${chk//<ellipse /}"
     chk="${chk//<polygon /}"; chk="${chk//<g>/}"; chk="${chk//<g /}"; chk="${chk//<\/g>/}"
-    [[ "$chk" == *"<"* || "$chk" == *"href"* || "$chk" == *"url("* ]] && return 1
+    [[ "$chk" == *"<"* || "$chk" == *"href"* || "$chk" == *"url("* || "$chk" == *"style"* || "$chk" == *"&#"* ]] && return 1
+    mt_match 'on[a-z]+[[:space:]]*=' "$low" && return 1
+    g_open=$(printf '%s' "$low" | grep -oE '<g([[:space:]]|>)' | wc -l)
+    g_close=$(printf '%s' "$low" | grep -oF '</g>' | wc -l)
+    (( g_open == g_close )) || return 1
     MT_FLAG[$cc]="$inner"
 }
 
@@ -4151,11 +4386,15 @@ mt_proof_mark() {
     t $x $(( cy + 18 )) 14 400 "$C_OUT" "$EL"
 }
 
-# Строка из присланных данных -> переменная <имя>: без управляющих символов, ≤ 200.
+# Строка из присланных данных -> переменная <имя>: без управляющих и BIDI, ≤ 200.
 mt_clean_set() {
-    local v="${2:-}"
-    v=${v//[$'\t\r\n\x1f']/ }; v=${v//[$MT_SUM_CTRL]/}
-    (( ${#v} > 200 )) && v="${v:0:200}"
+    local v="${2:-}" LC_ALL=C
+    v=${v//[$'\t\r\n\x1f']/ }
+    v=${v//[$MT_SUM_CTRL]/}
+    v=${v//$'\xe2\x80'[$'\x8e\x8f\xaa\xab\xac\xad\xae']/}
+    v=${v//$'\xe2\x81'[$'\xa6\xa7\xa8\xa9']/}
+    v=${v//$'\xd8\x9c'/}
+    (( ${#v} > 200 )) && v=$(vcut "$v" 200)
     printf -v "$1" '%s' "$v"
 }
 
@@ -4178,13 +4417,13 @@ mt_render_data() {
     SYS_IP4=""; SYS_IP6=""; SYS_COUNTRY="—"; SYS_CITY="—"; SYS_ASN="—"
     while IFS=$'\t' read -r k v x; do
         case "$k" in
-            id)      [[ "$v" =~ ^[0-9A-Z]{12}$ ]] && MT_PROOF_ID="$v" ;;
-            code)    [[ "$v" =~ ^MT(-[0-9A-Z]{4}){3}$ ]] && MT_PROOF_CODE="$v" ;;
-            bot)     [[ "$v" =~ ^[A-Za-z0-9_]{5,32}$ ]] && MT_PROOF_BOT="$v" ;;
-            date)    [[ "$v" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}$ ]] && MT_RUN_DATE="$v" ;;
-            ip4)     [[ "$v" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.\*\.\*$ ]] && SYS_IP4="$v" ;;
-            ip6)     [[ "$v" =~ ^[0-9a-f]{1,4}:[0-9a-f]{0,4}::\*$ ]] && SYS_IP6="$v" ;;
-            country) [[ "$v" =~ ^[A-Z]{2}$ ]] && SYS_COUNTRY="$v" ;;
+            id)      mt_match '^[0-9A-Z]{12}$' "$v" && MT_PROOF_ID="$v" ;;
+            code)    mt_match '^MT(-[0-9A-Z]{4}){3}$' "$v" && MT_PROOF_CODE="$v" ;;
+            bot)     mt_match '^[A-Za-z0-9_]{5,32}$' "$v" && MT_PROOF_BOT="$v" ;;
+            date)    mt_match '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}$' "$v" && MT_RUN_DATE="$v" ;;
+            ip4)     mt_match '^[0-9]{1,3}\.[0-9]{1,3}\.\*\.\*$' "$v" && SYS_IP4="$v" ;;
+            ip6)     mt_match '^[0-9a-f]{1,4}:[0-9a-f]{0,4}::\*$' "$v" && SYS_IP6="$v" ;;
+            country) mt_match '^[A-Z]{2}$' "$v" && SYS_COUNTRY="$v" ;;
             asn)     mt_clean_set SYS_ASN "$v" ;;
         esac
     done < "$dir/manifest"
@@ -4194,8 +4433,8 @@ mt_render_data() {
             case "$k" in
                 SYS_OS|SYS_KERNEL|SYS_ARCH|SYS_CPU|SYS_RAM|SYS_DISK|SYS_VIRT|SYS_CC|SYS_QDISC|SYS_UPTIME|SYS_LOAD)
                     mt_clean_set "$k" "$v" ;;
-                SYS_CORES) [[ "$v" =~ ^[0-9]{1,4}$ ]] && SYS_CORES="$v" ;;
-                SYS_UP_S)  [[ "$v" =~ ^[0-9]{1,10}$ ]] && SYS_UP_S="$v" ;;
+                SYS_CORES) mt_match '^[0-9]{1,4}$' "$v" && SYS_CORES="$v" ;;
+                SYS_UP_S)  mt_match '^[0-9]{1,10}$' "$v" && SYS_UP_S="$v" ;;
             esac
         done < "$dir/facts"
     fi
@@ -4412,7 +4651,8 @@ mt_int() {
 num10() {
     local v="${1//[^0-9.]/}" i f
     [[ -n "$v" ]] || { N10=0; return; }
-    i="${v%%.*}"; f="${v#"$i"}"; f="${f#.}"; f="${f:0:1}"
+    i="${v%%.*}"; f="${v#"$i"}"; f="${f#.}"; f="${f//[^0-9]/}"; f="${f:0:1}"
+    i="${i:0:12}"
     N10=$(( 10#${i:-0} * 10 + 10#${f:-0} ))
 }
 
@@ -4615,7 +4855,8 @@ mt_cpu_split() {
 # Аптайм по-русски -> UPT: «17 минут», «3 часа 5 минут», «2 дня 4 часа».
 mt_uptime_ru() {
     local s="${SYS_UP_S:-}" d h m
-    if [[ ! "$s" =~ ^[0-9]+$ ]]; then UPT="${SYS_UPTIME:-—}"; return; fi
+    if ! mt_match '^[0-9]{1,12}$' "$s"; then UPT="${SYS_UPTIME:-—}"; return; fi
+    s=$(( 10#$s ))
     d=$(( s / 86400 )); h=$(( s % 86400 / 3600 )); m=$(( s % 3600 / 60 ))
     if (( d > 0 )); then rp $d день дня дней; UPT="$d $RP"; (( h > 0 )) && { rp $h час часа часов; UPT+=" $h $RP"; }
     elif (( h > 0 )); then rp $h час часа часов; UPT="$h $RP"; (( m > 0 )) && { rp $m минута минуты минут; UPT+=" $m $RP"; }
@@ -4627,10 +4868,14 @@ mt_uptime_ru() {
 # Метрики -> M[подпись]=значение, MC[подпись]=цвет, порядок — ML[]
 mt_read_metrics() {
     M=(); MC=(); ML=()
-    local f="$SUMMARY_DIR/$1.metrics" l v c
+    local f="$SUMMARY_DIR/$1.metrics" l v c n=0
     [[ -s "$f" ]] || return 0
     while IFS=$'\x1f' read -r l v c; do
         [[ -n "$l" ]] || continue
+        (( ++n > 200 )) && break
+        (( ${#l} > 200 )) && l=$(vcut "$l" 200)
+        (( ${#v} > 200 )) && v=$(vcut "$v" 200)
+        (( ${#c} > 32 )) && c="${c:0:32}"
         M["$l"]="$v"; MC["$l"]="$c"; ML+=("$l")
     done < "$f"
 }
@@ -4638,10 +4883,19 @@ mt_read_metrics() {
 # Строки -> RK RN RS RT RV RF RA (вид, имя, slug, состояние, значение, доля, доп. поле)
 mt_read_rows() {
     RK=(); RN=(); RS=(); RT=(); RV=(); RF=(); RA=(); RL=()
-    local f="$SUMMARY_DIR/$1.services" k n s st v fr a l
+    local f="$SUMMARY_DIR/$1.services" k n s st v fr a l cnt=0
     [[ -s "$f" ]] || return 0
     while IFS=$'\x1f' read -r k n s st v fr a l; do
         [[ -n "$k" ]] || continue
+        (( ++cnt > 200 )) && break
+        (( ${#k} > 32 )) && k="${k:0:32}"
+        (( ${#n} > 200 )) && n=$(vcut "$n" 200)
+        (( ${#s} > 64 )) && s="${s:0:64}"
+        (( ${#st} > 32 )) && st="${st:0:32}"
+        (( ${#v} > 200 )) && v=$(vcut "$v" 200)
+        (( ${#fr} > 32 )) && fr="${fr:0:32}"
+        (( ${#a} > 200 )) && a=$(vcut "$a" 200)
+        (( ${#l} > 64 )) && l="${l:0:64}"
         RK+=("$k"); RN+=("$n"); RS+=("$s"); RT+=("$st"); RV+=("$v"); RF+=("$fr"); RA+=("$a"); RL+=("$l")
     done < "$f"
 }
@@ -5396,7 +5650,12 @@ page_ping() {
 # Те же страницы стопкой: каждая — вложенный <svg> со своим смещением.
 build_summary_svg() {
     mt_style_init; mt_album_plan; mt_run_counters
-    local tmp="${SUMMARY_DIR:-/tmp}/.page.svg" body="" y=0 i idx page
+    local tmp body="" y=0 i idx page
+    if [[ -n "$SUMMARY_DIR" ]]; then
+        tmp="$SUMMARY_DIR/.page.svg"
+    else
+        tmp=$(umask 077; mktemp) || return 1
+    fi
     MT_PAGE_N=$(( ${#MT_PAGE_IDX[@]} + 1 )); MT_PAGE_I=1
     build_page_cover > "$tmp"; page=$(<"$tmp")
     body+="<svg y=\"$y\"${page#<svg}"$'\n'; y=$(( y + MT_PAGE_H ))
@@ -5416,13 +5675,20 @@ build_summary_svg() {
 # Без TTY — просто строка и тихое ожидание: под `| bash` рисовать нечего.
 spin_run() {
     local msg="$1"; shift
-    local log="${SUMMARY_DIR:-/tmp}/step.log" rc t0
+    local log tmp_log=0 rc t0 line
+    if [[ -n "$SUMMARY_DIR" ]]; then
+        log="$SUMMARY_DIR/step.log"
+    else
+        log=$(umask 077; mktemp) || return 1
+        tmp_log=1
+    fi
     t0=$SECONDS
 
     if [[ ! -t 1 ]]; then
         echo -e "  ${msg}..."
         "$@" >"$log" 2>&1; rc=$?
         [[ $rc -eq 0 ]] && echo -e "  ${GREEN}готово${NC}" || echo -e "  ${RED}не вышло${NC}"
+        (( tmp_log )) && rm -f "$log"
         return $rc
     fi
 
@@ -5457,8 +5723,13 @@ spin_run() {
         echo -e "  ${GREEN}${gok}${NC} ${msg}"
     else
         echo -e "  ${RED}${gbad}${NC} ${msg}"
-        [[ -s "$log" ]] && sed -e 's/^/      /' "$log" | tail -4
+        if [[ -s "$log" ]]; then
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                printf '      %s\n' "$(mt_clean "$line")"
+            done < <(tail -4 "$log")
+        fi
     fi
+    (( tmp_log )) && rm -f "$log"
     return $rc
 }
 
@@ -5485,9 +5756,9 @@ step_build_svg() {
 step_render_png() {
     local svg="$SUMMARY_DIR/summary.svg" png="$SUMMARY_DIR/summary.png"
     printf '%s' "$svg" > "$SUMMARY_DIR/out.path"
-    if   command -v rsvg-convert &>/dev/null; then rsvg-convert -w 1280 -o "$png" "$svg" 2>/dev/null
-    elif command -v convert      &>/dev/null; then convert -density 96 -background none "$svg" "$png" 2>/dev/null
-    elif command -v magick       &>/dev/null; then magick  -density 96 -background none "$svg" "$png" 2>/dev/null
+    if   command -v rsvg-convert &>/dev/null; then rsvg-convert -w 1280 -o "$png" -- "$svg" 2>/dev/null
+    elif [[ "${MT_RENDER_DATA:-0}" != 1 ]] && command -v convert &>/dev/null; then convert -density 96 -background none "$svg" "$png" 2>/dev/null
+    elif [[ "${MT_RENDER_DATA:-0}" != 1 ]] && command -v magick  &>/dev/null; then magick  -density 96 -background none "$svg" "$png" 2>/dev/null
     fi
     [[ -s "$png" ]] || return 1
     printf '%s' "$png" > "$SUMMARY_DIR/out.path"
@@ -5524,9 +5795,12 @@ mt_render_page() {
     local w=$(( W * MT_PAGE_SCALE )) h=$(( MT_PAGE_H * MT_PAGE_SCALE ))
     local -a geo
     if (( h > MT_MAXSIDE )); then geo=( -h "$MT_MAXSIDE" ); else geo=( -w "$w" ); fi
-    if   command -v rsvg-convert &>/dev/null; then rsvg-convert "${geo[@]}" -o "$png" "$svg" 2>/dev/null
-    elif command -v magick       &>/dev/null; then magick  -density 220 -background none "$svg" -resize "${w}x${MT_MAXSIDE}>" "$png" 2>/dev/null
-    elif command -v convert      &>/dev/null; then convert -density 220 -background none "$svg" -resize "${w}x${MT_MAXSIDE}>" "$png" 2>/dev/null
+    if command -v rsvg-convert &>/dev/null; then
+        rsvg-convert "${geo[@]}" -o "$png" -- "$svg" 2>/dev/null
+    elif [[ "${MT_RENDER_DATA:-0}" != 1 ]]; then
+        if   command -v magick  &>/dev/null; then magick  -density 220 -background none "$svg" -resize "${w}x${MT_MAXSIDE}>" "$png" 2>/dev/null
+        elif command -v convert &>/dev/null; then convert -density 220 -background none "$svg" -resize "${w}x${MT_MAXSIDE}>" "$png" 2>/dev/null
+        fi
     fi
     [[ -s "$png" ]] || return 1
     printf '%s\n' "$png" >> "$SUMMARY_DIR/pages.list"
@@ -5853,12 +6127,15 @@ step_proof_finish() {
 }
 
 # Открытый ключ подписи по kid (SubjectPublicKeyInfo DER, base64) из MT_PROOF_KEYS; с датой
-# отзыва ключ годен только для записей до неё.
+# отзыва ключ годен только для записей до неё (при отсутствии/битой дате — fail-closed).
 mt_proof_key() {   # <kid> <дата записи ГГГГ-ММ-ДД> -> ключ
-    local kid key revoked
+    local kid key revoked LC_ALL=C
     while read -r kid key revoked; do
         [[ "$kid" == "$1" && -n "$key" ]] || continue
-        if [[ -n "$revoked" && ! "$2" < "$revoked" ]]; then return 2; fi
+        if [[ -n "$revoked" ]]; then
+            [[ "$2" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 2
+            [[ "$2" < "$revoked" ]] || return 2
+        fi
         printf '%s' "$key"; return 0
     done <<< "$MT_PROOF_KEYS"
     return 1
@@ -5867,14 +6144,15 @@ mt_proof_key() {   # <kid> <дата записи ГГГГ-ММ-ДД> -> клю�
 # --verify <код|файл>: проверка подписи Multitest вшитым открытым ключом бота. openssl — любой,
 # с 1.0.2: подпись ECDSA P-256 / SHA-256. Код — запись скачивается у бота (без ключа сервера).
 mt_verify() {
-    local arg="${1:-}" d pid code tag kid sig key day line f rc
+    local arg="${1:-}" d pid code tag kid sig key day line f rc by_code=0 rec_code=""
     [[ -n "$arg" ]] || { echo "Использование: multitest --verify MT-XXXX-XXXX-XXXX | файл.txt"; return 2; }
     command -v openssl &>/dev/null || install_package openssl >/dev/null 2>&1
     command -v openssl &>/dev/null || { echo "Нужен openssl — или проверьте код в боте @$MT_BOT_USERNAME."; return 1; }
-    d=$(mktemp -d) || return 1
+    d=$(umask 077; mktemp -d) || return 1
     if [[ -f "$arg" ]]; then
-        cp "$arg" "$d/signed" || { rm -rf "$d"; return 1; }
+        cp -- "$arg" "$d/signed" || { rm -rf "$d"; return 1; }
     else
+        by_code=1
         pid=$(printf '%s' "$arg" | tr 'a-z' 'A-Z' | tr -d ' -' | sed 's/^MT//' | tr 'OIL' '011')
         if ! mt_match '^[0-9A-Z]{12}$' "$pid"; then
             echo "Код подписи — вида MT-XXXX-XXXX-XXXX."; rm -rf "$d"; return 2
@@ -5906,6 +6184,14 @@ mt_verify() {
             *) printf '%sНезнакомый ключ %s%s — обновите multitest.\n' \
                    "$YELLOW" "$(mt_clean "$kid")" "$NC" ;;
         esac
+    fi
+    if (( rc == 0 && by_code == 1 )); then
+        rec_code=$(awk -F'\t' '$1 == "code" { print $2; exit }' "$d/rec.txt")
+        if [[ "$rec_code" != "$(mt_proof_code "$pid")" ]]; then
+            printf '%sКод в записи (%s) не совпадает с запрошенным (%s)%s — возможна подмена.\n' \
+                "$RED" "$(mt_clean "$rec_code")" "$(mt_proof_code "$pid")" "$NC"
+            rc=1
+        fi
     fi
     if (( rc )); then
         echo -e "${RED}${BOLD}Подпись НЕВЕРНА${NC} — запись подделана или изменена."

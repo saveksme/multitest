@@ -3,3 +3,4 @@
 *.md   text eol=lf
 *.yml  text eol=lf
 *.txt  text eol=lf
+*.sig  text eol=lf

@@ -99,6 +99,16 @@ check "claim вместо ссылки и QR"           'grep -qx "https://bot.t
 check "спросил про аккаунт, answer=yes"    'grep -qF "Telegram-аккаунта" "$T_W/out" && grep -qF "Иван (@ivan)" "$T_W/out" && grep -qx "answer=yes" "$T_W/curl/argv.2"'
 check "в confirm кода уже нет"             '! grep -qF "X-Pair-Token" "$T_W/curl/stdin.2"'
 
+# передача кода через stdin (--pair -) и MT_PAIR_TOKEN без экспозиции в argv
+rm -f "$MT_CONF"; fresh; answers y
+t_respond 200 "approved %40ivan"; t_respond 200 "ok AbCdEf123456"
+printf '%s\n' "$JOIN" | mt_tg_pair - > "$T_W/out" 2>&1; rc=$?
+check "--pair -: код из stdin"             '[ $rc = 0 ] && grep -qF "X-Pair-Token: $JOIN" "$T_W/curl/stdin.1"'
+rm -f "$MT_CONF"; fresh; answers y
+t_respond 200 "approved %40ivan"; t_respond 200 "ok AbCdEf123456"
+MT_PAIR_TOKEN="$JOIN" mt_tg_pair > "$T_W/out" 2>&1; rc=$?
+check "MT_PAIR_TOKEN: код из окружения"    '[ $rc = 0 ] && grep -qF "X-Pair-Token: $JOIN" "$T_W/curl/stdin.1"'
+
 rm -f "$MT_CONF"; fresh; answers n; t_respond 200 "approved %40mallory"; t_respond 200 "cancelled"
 mt_tg_pair "$JOIN" > "$T_W/out" 2>&1; rc=$?
 check "чужой аккаунт → «нет», конфига нет" '[ $rc = 1 ] && [ ! -e "$MT_CONF" ] && grep -qx "answer=no" "$T_W/curl/argv.2"'
