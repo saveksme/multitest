@@ -541,14 +541,233 @@ run_censorcheck_tlab() {
         "6cce44c3c76d1870f235776799d4e56fb4b1b08ba876b2b6cc99ea51256cb480"
 }
 
+# Встроенный раннер iPerf3 до российских серверов: прямой запуск iperf3 без внешнего
+# скрипта, бюджет поиска рабочего порта на один хост (20 с) и таймаут одного зонда (5 с).
+MT_IPERF_HOST_BUDGET="${MT_IPERF_HOST_BUDGET:-20}"
+MT_IPERF_PROBE_TIMEOUT="${MT_IPERF_PROBE_TIMEOUT:-5}"
+MT_IPERF_TEST_TIME="${MT_IPERF_TEST_TIME:-10}"
+MT_IPERF_RUN_TIMEOUT="${MT_IPERF_RUN_TIMEOUT:-20}"
+
+# Запуск команды с таймаутом (совместимо с GNU coreutils и BusyBox timeout).
+mt_iperf3_timeout() {
+    local secs="$1"
+    shift
+    [[ "$secs" =~ ^[1-9][0-9]*$ ]] || secs=5
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$secs" "$@"
+    else
+        "$@"
+    fi
+}
+
+# Поиск свободного рабочего порта на одном хосте с жёстким бюджетом времени
+# (MT_IPERF_HOST_BUDGET, по умолчанию 20 с) и таймаутом одного зонда (5 с).
+# Различает «сервер занят» (быстрый ответ → сразу следующий порт),
+# зависание по таймауту (rc 124/143/137 → пробуем дальше, пока не исчерпан бюджет),
+# и фатальные ошибки DNS/маршрута (немедленный выход без перебора остальных портов).
+mt_iperf3_find_port() {
+    local host="$1" ports="$2"
+    local budget="${MT_IPERF_HOST_BUDGET:-20}"
+    local probe_t="${MT_IPERF_PROBE_TIMEOUT:-5}"
+    local start now wall spent=0 elapsed rem pt port out lo rc
+
+    [[ "$budget" =~ ^[1-9][0-9]*$ ]] || budget=20
+    [[ "$probe_t" =~ ^[1-9][0-9]*$ ]] || probe_t=5
+
+    printf -v start '%(%s)T' -1
+    for port in $ports; do
+        printf -v now '%(%s)T' -1
+        wall=$(( now - start ))
+        (( wall < 0 )) && wall=0
+        elapsed=$wall
+        (( spent > elapsed )) && elapsed=$spent
+        rem=$(( budget - elapsed ))
+        (( rem <= 0 )) && return 1
+        pt=$probe_t
+        (( rem < pt )) && pt=$rem
+
+        out=$(mt_iperf3_timeout "$pt" iperf3 -c "$host" -p "$port" -t 1 2>&1)
+        rc=$?
+        if (( rc == 0 )); then
+            printf '%s\n' "$port"
+            return 0
+        fi
+
+        lo="${out,,}"
+        # Сервер занят — быстрый ответ (~0.1 с): пробуем следующий порт.
+        if [[ "$lo" == *"busy"* ]]; then
+            continue
+        fi
+
+        # Порт завис по таймауту (GNU 124, BusyBox 143/137) — учитываем время
+        # в бюджете хоста и пробуем следующий порт, пока бюджет не исчерпан.
+        if (( rc == 124 || rc == 143 || rc == 137 )); then
+            spent=$(( spent + pt ))
+            printf -v now '%(%s)T' -1
+            wall=$(( now - start ))
+            (( wall < 0 )) && wall=0
+            elapsed=$wall
+            (( spent > elapsed )) && elapsed=$spent
+            (( budget - elapsed <= 0 )) && return 1
+            continue
+        fi
+
+        # Ошибка DNS или недостижимость сети — остальные порты этого хоста не помогут.
+        case "$lo" in
+            *"name or service not known"*|*"temporary failure in name resolution"*|\
+            *"no address associated"*|*"network is unreachable"*|*"no route to host"*|\
+            *"unable to resolve"*|*"unknown host"*)
+                return 1 ;;
+        esac
+    done
+    return 1
+}
+
+# Замер скорости на найденном порту: -P 8, при отказе — fallback -P 4, затем -P 1.
+# Возвращает в stdout «<download_mbps> <upload_mbps>» (числа %.1f в локали C).
+mt_iperf3_run_host() {
+    local host="$1" port="$2"
+    local t_sec="${MT_IPERF_TEST_TIME:-10}"
+    local r_to="${MT_IPERF_RUN_TIMEOUT:-20}"
+    local streams json raw pair rc
+
+    [[ "$t_sec" =~ ^[1-9][0-9]*$ ]] || t_sec=10
+    [[ "$r_to" =~ ^[1-9][0-9]*$ ]] || r_to=20
+
+    for streams in 8 4 1; do
+        json=$(mt_iperf3_timeout "$r_to" iperf3 -c "$host" -p "$port" -P "$streams" -t "$t_sec" -J 2>/dev/null)
+        rc=$?
+        if (( rc == 0 )) && [[ -n "$json" ]]; then
+            raw=$(printf '%s\n' "$json" | jq -r '
+                select((.error // null) == null)
+                | [(.end.sum_received.bits_per_second // empty),
+                   (.end.sum_sent.bits_per_second // empty)]
+                | select(length == 2)
+                | "\(.[0]) \(.[1])"
+            ' 2>/dev/null | head -n 1)
+            if [[ -n "$raw" ]]; then
+                pair=$(printf '%s\n' "$raw" | LC_ALL=C awk '
+                    $1 ~ /^[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$/ &&
+                    $2 ~ /^[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$/ &&
+                    ($1 + 0) > 0 && ($2 + 0) > 0 {
+                        printf "%.1f %.1f\n", $1 / 1e6, $2 / 1e6
+                    }')
+                if [[ -n "$pair" ]]; then
+                    printf '%s\n' "$pair"
+                    return 0
+                fi
+            fi
+        fi
+        # Зависание замера по таймауту — переходим к резервному хосту, не тратя ещё 2×20 с.
+        (( rc == 124 || rc == 143 || rc == 137 )) && return 1
+    done
+    return 1
+}
+
+# Средний пинг до хоста (мс, %.1f в локали C). Без PCRE (grep -oP) — работает
+# и с iputils ping, и с BusyBox ping (Alpine). При отсутствии ping — возвращает 1.
+mt_iperf3_ping() {
+    local host="$1" out ms
+    command -v ping >/dev/null 2>&1 || return 1
+    out=$(mt_iperf3_timeout 12 ping -c 4 -W 2 "$host" 2>/dev/null) || [[ -n "$out" ]] || return 1
+    ms=$(printf '%s\n' "$out" | LC_ALL=C awk '
+        /min\/avg\/max/ {
+            s = $0
+            sub(/^.*=[ \t]*/, "", s)
+            n = split(s, a, "/")
+            if (n >= 2 && a[2] ~ /^[0-9]+(\.[0-9]+)?$/) {
+                avg = a[2] + 0
+                got = 1
+            }
+        }
+        !got && /time=[0-9]/ {
+            s = $0
+            sub(/^.*time=/, "", s)
+            sub(/[^0-9.].*$/, "", s)
+            if (s ~ /^[0-9]+(\.[0-9]+)?$/) {
+                sum += s + 0
+                cnt++
+            }
+        }
+        END {
+            if (got) printf "%.1f\n", avg
+            else if (cnt > 0) printf "%.1f\n", sum / cnt
+        }')
+    [[ -n "$ms" ]] || return 1
+    printf '%s\n' "$ms"
+}
+
+# Замер одного города: primary-хост → при отказе/таймауте fallback-хост.
+# Строка результата печатается сразу по завершении города (построчный вывод).
+mt_iperf3_city() {
+    local p_city="$1" p_host="$2" p_ports="$3"
+    local f_city="$4" f_host="$5" f_ports="$6"
+    local label="" used_host="" port="" pair="" dl="" ul="" ms="" ping_str="N/A"
+
+    port=$(mt_iperf3_find_port "$p_host" "$p_ports")
+    if [[ -n "$port" ]]; then
+        pair=$(mt_iperf3_run_host "$p_host" "$port")
+        if [[ -n "$pair" ]]; then
+            label="$p_city"
+            used_host="$p_host"
+        fi
+    fi
+
+    if [[ -z "$pair" && -n "$f_host" ]]; then
+        port=$(mt_iperf3_find_port "$f_host" "$f_ports")
+        if [[ -n "$port" ]]; then
+            pair=$(mt_iperf3_run_host "$f_host" "$port")
+            if [[ -n "$pair" ]]; then
+                label="${f_city:-$p_city}"
+                used_host="$f_host"
+            fi
+        fi
+    fi
+
+    if [[ -n "$pair" ]]; then
+        read -r dl ul <<< "$pair"
+        ms=$(mt_iperf3_ping "$used_host" 2>/dev/null) || ms=""
+        [[ "$ms" =~ ^[0-9]+(\.[0-9]+)?$ ]] && ping_str="${ms} ms"
+        printf '%-18s %-15s %-15s %s\n' "$label" "${dl} Mbps" "${ul} Mbps" "$ping_str"
+        return 0
+    fi
+
+    printf '%-18s %-15s %-15s %s\n' "$p_city" "-" "-" "N/A"
+    return 1
+}
+
 run_iperf3_ru() {
     print_separator "iPerf3 — тест до российских серверов"
-    check_and_install curl
-    check_and_install iperf3
-    check_and_install jq
-    mt_run_remote_script "iPerf3 RU" \
-        "https://raw.githubusercontent.com/itdoginfo/russian-iperf3-servers/02d70c297caef09f3c0d07a7422ca80389e24910/speedtest.sh" \
-        "068d37703beab0ec7e44a24ed45f6e911af51511ea6476a85add7250fab3d3dc"
+    check_and_install iperf3 || return 1
+    check_and_install jq || return 1
+
+    # Шапка в точном порядке Download / Upload / Ping для parse_iperf3 — сразу до цикла.
+    printf '%-18s %-15s %-15s %s\n' "Server" "Download" "Upload" "Ping"
+    printf '%-18s %-15s %-15s %s\n' "------" "--------" "------" "----"
+
+    local ok=0
+    mt_iperf3_city \
+        "Moscow"           "spd-rudp.hostkey.ru" "5201 5202 5203 5204 5205 5206 5207 5208 5209" \
+        "Moscow"           "mskst.st.mtsws.net"  "3333" && ok=$((ok + 1))
+    mt_iperf3_city \
+        "Saint Petersburg" "st.spb.ertelecom.ru" "5201 5202" \
+        "Vladimir"         "speed-vld.vtt.net"   "5201" && ok=$((ok + 1))
+    mt_iperf3_city \
+        "Nizhny Novgorod"  "speed-nn.vtt.net"    "5201" \
+        "Saransk"          "speed-sar.vtt.net"   "5201" && ok=$((ok + 1))
+    mt_iperf3_city \
+        "Kazan"            "kazst.st.mtsws.net"  "3333" \
+        "Saratov"          "speed.vtt.net"       "5201" && ok=$((ok + 1))
+    mt_iperf3_city \
+        "Tyumen"           "tumst.st.mtsws.net"  "3333" \
+        "Voronezh"         "voronezh-speedtest.corbina.net" "5201" && ok=$((ok + 1))
+
+    if (( ok == 0 )); then
+        echo ""
+        echo -e "  ${YELLOW}Не удалось измерить скорость ни до одного сервера РФ.${NC}"
+        return 1
+    fi
+    return 0
 }
 
 run_yabs() {
@@ -1228,6 +1447,14 @@ mt_run_selected() {
         if [[ "$killed" == timeout ]]; then
             echo -e "  ${YELLOW}Тест не уложился во время и остановлен.${NC}"
             test_status[$i]="ошибка"
+            if [[ -s "${test_log[$i]}" ]]; then
+                parse_test_output "${test_funcs[$i]}" "${test_log[$i]}" \
+                    "$SUMMARY_DIR/${test_funcs[$i]}.metrics" "$SUMMARY_DIR/${test_funcs[$i]}.services"
+                if [[ -s "$SUMMARY_DIR/${test_funcs[$i]}.metrics" || -s "$SUMMARY_DIR/${test_funcs[$i]}.services" ]]; then
+                    echo -e "  ${CYAN}Частичный результат сохранён.${NC}"
+                    test_status[$i]="выполнен"
+                fi
+            fi
         elif [[ -n "$killed" || $MULTITEST_SKIPPED -eq 1 ]]; then
             echo ""
             echo -e "  ${YELLOW}Тест пропущен.${NC}"
@@ -2828,8 +3055,10 @@ capture_test() {
     # ТСПУ спрашивает наш API прямо из подоболочки — без этих функций и адресов он
     # там не живёт. Ключ сервера не экспортируем: в окружении сторонних тестов ему не место.
     export MT_BOT_API MT_API MT_CURL MT_UA MT_SUM_CTRL
+    export MT_IPERF_HOST_BUDGET MT_IPERF_PROBE_TIMEOUT MT_IPERF_TEST_TIME MT_IPERF_RUN_TIMEOUT
     export -f print_separator check_and_install install_package detect_pkg_manager mt_pkg_for mt_api spin_run
     export -f mt_clean mt_resp_body mt_sha256 mt_wget_https mt_run_remote_script mt_ipquality_family mt_match
+    export -f mt_iperf3_timeout mt_iperf3_ping mt_iperf3_find_port mt_iperf3_run_host mt_iperf3_city
     export -f "${MT_CAT_FUNCS[@]}"
 
     if [[ "$SCRIPT_CAPTURE" == "util" && -n "${MT_JOB_DIR:-}" && -n "${MT_TEST_NUM:-}" ]]; then
