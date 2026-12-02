@@ -58,20 +58,45 @@ fresh; t_respond 200 "ok"
 mt_agent_job "job Jaaaaaaaaaaaaaaaaaaa nope_test" > "$T_W/out" 2>&1
 check "незнакомый тест → bad_tests"      '[ ! -e "$T_W/calls" ] && grep -qx "reason=bad_tests" "$T_W/curl/argv.1"'
 
-# 5. Лимиты: раньше 5 минут — отказ с ожиданием
+# 5. Лимиты: раньше 30 с — отказ с ожиданием, точный расчёт суток/тяжёлых и история tail -n 199
 fresh; t_respond 200 "ok"
 mt_agent_job "job Jbbbbbbbbbbbbbbbbbbb ip_region" > "$T_W/out" 2>&1
-check "лимит частоты → local_limit"      '[ ! -e "$T_W/calls" ] && grep -qx "reason=local_limit" "$T_W/curl/argv.1" && grep -qE "^wait=[0-9]+$" "$T_W/curl/argv.1"'
+check "лимит частоты → local_limit (≤30 с)" '[ ! -e "$T_W/calls" ] && grep -qx "reason=local_limit" "$T_W/curl/argv.1" && grep -qE "^wait=([1-9]|[12][0-9]|30)$" "$T_W/curl/argv.1"'
 printf -v now '%(%s)T' -1
 : > "$MT_AGENT_DIR/agent.runs"
-for (( k = 0; k < MT_LIM_HEAVY; k++ )); do printf '%s 1\n' $(( now - 7200 + k * 600 )) >> "$MT_AGENT_DIR/agent.runs"; done
+printf '%s 1\n' $(( now - 90000 )) >> "$MT_AGENT_DIR/agent.runs"
+for (( k = 0; k < MT_LIM_HEAVY; k++ )); do printf '%s 1\n' $(( now - 7200 + k * 120 )) >> "$MT_AGENT_DIR/agent.runs"; done
 w=$(mt_agent_limits "yabs"); rc=$?
-check "тяжёлых сверх лимита в сутки — нельзя" '[ $rc = 1 ] && [ "$w" = 3600 ]'
+check "тяжёлых сверх лимита в сутки — точный wait" '[ $rc = 1 ] && [ "$w" -ge 79190 ] && [ "$w" -le 79205 ]'
 w=$(mt_agent_limits "ip_region"); rc=$?
 check "лёгкий тест при этом можно"       '[ $rc = 0 ]'
+: > "$MT_AGENT_DIR/agent.runs"
+printf '%s 1\n' $(( now - 86385 )) >> "$MT_AGENT_DIR/agent.runs"
+for (( k = 1; k < MT_LIM_HEAVY; k++ )); do printf '%s 1\n' $(( now - 3600 + k * 60 )) >> "$MT_AGENT_DIR/agent.runs"; done
+w=$(mt_agent_limits "yabs"); rc=$?
+check "тяжёлый лимит у границы окна → мин. 60 с" '[ $rc = 1 ] && [ "$w" = 60 ]'
+: > "$MT_AGENT_DIR/agent.runs"
+printf '%s 0\n' $(( now - 90000 )) >> "$MT_AGENT_DIR/agent.runs"
+for (( k = 0; k < MT_LIM_DAY; k++ )); do printf '%s 0\n' $(( now - 10000 + k * 120 )) >> "$MT_AGENT_DIR/agent.runs"; done
+w=$(mt_agent_limits "ip_region"); rc=$?
+check "дневной лимит → точный wait, не 3600" '[ $rc = 1 ] && [ "$w" -ge 76390 ] && [ "$w" -le 76405 ]'
+: > "$MT_AGENT_DIR/agent.runs"
+printf '%s 0\n' $(( now - 86390 )) >> "$MT_AGENT_DIR/agent.runs"
+for (( k = 1; k < MT_LIM_DAY; k++ )); do printf '%s 0\n' $(( now - 5000 + k * 60 )) >> "$MT_AGENT_DIR/agent.runs"; done
+w=$(mt_agent_limits "ip_region"); rc=$?
+check "дневной лимит у границы окна → мин. 60 с" '[ $rc = 1 ] && [ "$w" = 60 ]'
 printf '%s 0\n' $(( now + 99999 )) > "$MT_AGENT_DIR/agent.runs"
 w=$(mt_agent_limits "ip_region"); rc=$?
-check "время из будущего не ломает лимит" '[ $rc = 1 ] && [ "$w" -le 300 ]'
+check "время из будущего не ломает лимит" '[ $rc = 1 ] && [ "$w" -le 30 ]'
+: > "$MT_AGENT_DIR/agent.runs"
+for (( k = 0; k < 60; k++ )); do printf '%s 0\n' $(( now - 5000 + k )) >> "$MT_AGENT_DIR/agent.runs"; done
+mt_agent_record "ip_region"
+check "record хранит >50 записей (tail -n 199)" '[ "$(wc -l < "$MT_AGENT_DIR/agent.runs")" = 61 ]'
+for (( k = 0; k < 160; k++ )); do printf '%s 0\n' $(( now - 4000 + k )) >> "$MT_AGENT_DIR/agent.runs"; done
+mt_agent_record "yabs"
+check "record ограничивает историю 200 записями" '[ "$(wc -l < "$MT_AGENT_DIR/agent.runs")" = 200 ]'
+terms_out=$(mt_agent_terms)
+check "mt_agent_terms: 30 с, 40, 15 (без 0 мин)" 'printf "%s" "$terms_out" | grep -q "30 с" && printf "%s" "$terms_out" | grep -q "40" && printf "%s" "$terms_out" | grep -q "15" && ! printf "%s" "$terms_out" | grep -q "0 мин"'
 rm -f "$MT_AGENT_DIR/agent.runs"
 
 # 6. «Остановить» между тестами: ответ cancel на progress — дальше не идём
@@ -86,7 +111,7 @@ rm -f "$MT_AGENT_DIR/agent.runs"
 fresh; t_respond 200 "ok"; t_respond 401 "err auth"; t_respond 401 "err auth"
 MT_AGENT_POLLS=2 mt_agent_main > "$T_W/out" 2>&1; rc=$?
 check "401 → ключ цел, служба на месте"  '[ -e "$MT_CONF" ] && [ ! -e "$T_W/systemctl" ]'
-check "hello с agent=1 и лимитами"       'grep -qx "agent=1" "$T_W/curl/argv.1" && grep -qx "lim=300,12,4" "$T_W/curl/argv.1"'
+check "hello с agent=1 и лимитами"       'grep -qx "agent=1" "$T_W/curl/argv.1" && grep -qx "lim=30,40,15" "$T_W/curl/argv.1"'
 check "опрос — GET с wait"               'grep -qx -- "-G" "$T_W/curl/argv.2" && grep -qx "wait=25" "$T_W/curl/argv.2"'
 
 # 8. revoked → ключ и служба прочь, выход 78
@@ -115,12 +140,14 @@ check "unit: контейнер без mount-ns"     'printf "%s\n" "$u_ct" | gr
 u_ct2=$(MT_CONTAINER=auto; systemd-detect-virt() { return 0; }; mt_agent_unit)
 check "unit: автодетект контейнера"      '! printf "%s\n" "$u_ct2" | grep -qE "^(ProtectHome|PrivateTmp|RestrictNamespaces)="'
 
-# 11. Без MT_UPDATE_KEYS upgrade не качает (fail-closed), а фоновый таймер выключен по умолчанию
+# 11. Без MT_UPDATE_KEYS upgrade не качает (fail-closed) и шлёт failed/disabled; фоновый таймер выключен
 pair; fresh
 t_respond 200 "ok"                                   # hello
 t_respond 200 "upgrade"                              # poll
+t_respond 200 "ok"                                   # /v1/agent/upgrade failed disabled
 MT_UPDATE_KEYS="" MT_AGENT_POLLS=1 mt_agent_main > "$T_W/out" 2>&1
-check "upgrade без ключа: ничего не качает" '! grep -q "REEXEC" "$T_W/calls" 2>/dev/null && [ "$(t_calls)" = 2 ] && grep -q "вручную" "$T_W/out"'
+check "upgrade без ключа: ничего не качает" '! grep -q "REEXEC" "$T_W/calls" 2>/dev/null && ! grep -qF "$REPO_URL" "$T_W"/curl/argv.* && [ "$(t_calls)" = 3 ] && grep -q "вручную" "$T_W/out"'
+check "upgrade без ключа: событие failed disabled" 'grep -qx "https://bot.test/v1/agent/upgrade" "$T_W/curl/argv.3" && grep -qx "status=failed" "$T_W/curl/argv.3" && grep -qx "reason=disabled" "$T_W/curl/argv.3" && grep -qx "v=$SCRIPT_VERSION" "$T_W/curl/argv.3" && grep -qx "10" "$T_W/curl/argv.3"'
 
 pair; fresh
 t_respond 200 "ok"                                   # hello
@@ -128,7 +155,7 @@ t_respond 200 "idle"                                 # poll
 MT_REPO_CHECK_EVERY=0 MT_AGENT_POLLS=1 mt_agent_main > "$T_W/out" 2>&1
 check "фоновый таймер по умолчанию выключен" '[ "$(t_calls)" = 2 ] && ! grep -qF "$REPO_URL" "$T_W"/curl/argv.*'
 
-# 11б. Подписанный upgrade по кнопке из бота работает даже при MT_AUTO_UPDATE=0
+# 11б. Подписанный upgrade по кнопке из бота работает даже при MT_AUTO_UPDATE=0 + события /v1/agent/upgrade
 if command -v openssl >/dev/null 2>&1; then
     openssl ecparam -name prime256v1 -genkey -noout -out "$T_W/upd.key" 2>/dev/null
     UPUB=$(openssl ec -in "$T_W/upd.key" -pubout -outform DER 2>/dev/null | openssl base64 -A)
@@ -136,28 +163,125 @@ if command -v openssl >/dev/null 2>&1; then
     echo "# signed-release" >> "$T_W/upd.sh"
     USIG="r1 $(openssl dgst -sha256 -sign "$T_W/upd.key" "$T_W/upd.sh" | openssl base64 -A)"
 
-    # Поддельный скрипт с вредоносным телом НЕ должен выполниться в mt_agent_ok
+    # Поддельный скрипт с вредоносным телом НЕ должен выполниться в mt_agent_ok; уходят start и failed bad_sig
     printf '#!/bin/bash\ntouch %s/pwn_upd\necho agent-ok\n' "$T_W" > "$T_W/evil_upd.sh"
     pair; fresh
-    t_respond 200 "ok"                               # hello
-    t_respond 200 "upgrade"                          # poll
-    t_respond 200 "$(cat "$T_W/evil_upd.sh")"        # подменённый скрипт
-    t_respond 200 "$USIG"                            # подпись от другого файла
+    t_respond 200 "ok"                               # 1: hello
+    t_respond 200 "upgrade"                          # 2: poll
+    t_respond 200 "ok"                               # 3: /v1/agent/upgrade start
+    t_respond 200 "$(cat "$T_W/evil_upd.sh")"        # 4: подменённый скрипт
+    t_respond 200 "$USIG"                            # 5: подпись от другого файла
+    t_respond 200 "ok"                               # 6: /v1/agent/upgrade failed bad_sig
     MT_UPDATE_KEYS="r1 $UPUB" MT_AGENT_POLLS=1 mt_agent_main > "$T_W/out" 2>&1
     check "подпись: битая подпись отклонена до запуска" '! [ -e "$T_W/pwn_upd" ] && ! [ -e "$T_W/calls" ] && grep -q "подпись обновления не прошла" "$T_W/out"'
+    check "upgrade события: start + failed bad_sig" 'grep -qx "https://bot.test/v1/agent/upgrade" "$T_W/curl/argv.3" && grep -qx "status=start" "$T_W/curl/argv.3" && grep -qx "https://bot.test/v1/agent/upgrade" "$T_W/curl/argv.6" && grep -qx "status=failed" "$T_W/curl/argv.6" && grep -qx "reason=bad_sig" "$T_W/curl/argv.6"'
 
     pair; fresh
     mkdir -p "${MT_CLI_BIN%/*}"; cp "$T_ROOT/multitest.sh" "$MT_CLI_BIN"
-    t_respond 200 "ok"                               # hello
-    t_respond 200 "upgrade"                          # poll
+    t_respond 200 "ok"                               # 1: hello
+    t_respond 200 "upgrade"                          # 2: poll
+    t_respond 200 "ok"                               # 3: /v1/agent/upgrade start
     # Пишем тело напрямую (t_respond добавил бы лишний \n и сломал подпись)
-    cp "$T_W/upd.sh" "$T_W/curl/resp.3.body"; printf '200' > "$T_W/curl/resp.3.code"
-    t_respond 200 "$USIG"                            # .sig
+    cp "$T_W/upd.sh" "$T_W/curl/resp.4.body"; printf '200' > "$T_W/curl/resp.4.code"
+    t_respond 200 "$USIG"                            # 5: .sig
     MT_UPDATE_KEYS="r1 $UPUB" MT_AGENT_POLLS=1 mt_agent_main > "$T_W/out" 2>&1
     check "upgrade из бота: reexec вызван"      'grep -qx "REEXEC" "$T_W/calls"'
     check "upgrade из бота: копия заменена"     'grep -q "signed-release" "$MT_AGENT_BIN"'
     check "upgrade из бота: CLI тоже обновлён"  'grep -q "signed-release" "$MT_CLI_BIN"'
-    check "upgrade из бота: тянул REPO_URL и .sig" 'grep -qxF "$REPO_URL" "$T_W/curl/argv.3" && grep -qxF "${REPO_URL}.sig" "$T_W/curl/argv.4"'
+    check "upgrade из бота: start, REPO_URL и .sig" 'grep -qx "status=start" "$T_W/curl/argv.3" && grep -qxF "$REPO_URL" "$T_W/curl/argv.4" && grep -qxF "${REPO_URL}.sig" "$T_W/curl/argv.5" && [ "$(t_calls)" = 5 ]'
+
+    # 11в. Репозиторий совпадает с текущим файлом → start + same (без скачивания .sig и reexec)
+    pair; fresh
+    t_respond 200 "ok"                               # 1: hello
+    t_respond 200 "upgrade"                          # 2: poll
+    t_respond 200 "ok"                               # 3: /v1/agent/upgrade start
+    cp "$T_W/upd.sh" "$T_W/curl/resp.4.body"; printf '200' > "$T_W/curl/resp.4.code"
+    t_respond 200 "ok"                               # 5: /v1/agent/upgrade same
+    MT_SELF="$T_W/upd.sh" MT_UPDATE_KEYS="r1 $UPUB" MT_AGENT_POLLS=1 mt_agent_main > "$T_W/out" 2>&1
+    check "upgrade same: start + same без reexec" '! [ -e "$T_W/calls" ] && [ "$(t_calls)" = 5 ] && grep -qx "status=start" "$T_W/curl/argv.3" && grep -qx "https://bot.test/v1/agent/upgrade" "$T_W/curl/argv.5" && grep -qx "status=same" "$T_W/curl/argv.5" && ! grep -q "^reason=" "$T_W/curl/argv.5"'
+
+    # 11г. Нет файла .sig → start + failed no_sig
+    pair; fresh
+    t_respond 200 "ok"                               # 1: hello
+    t_respond 200 "upgrade"                          # 2: poll
+    t_respond 200 "ok"                               # 3: /v1/agent/upgrade start
+    cp "$T_W/upd.sh" "$T_W/curl/resp.4.body"; printf '200' > "$T_W/curl/resp.4.code"
+    # 5: .sig отсутствует → ошибка curl
+    printf '200' > "$T_W/curl/resp.6.code"; printf 'ok\n' > "$T_W/curl/resp.6.body"
+    MT_UPDATE_KEYS="r1 $UPUB" MT_AGENT_POLLS=1 mt_agent_main > "$T_W/out" 2>&1
+    check "upgrade no_sig: событие failed no_sig" '! [ -e "$T_W/calls" ] && grep -qx "https://bot.test/v1/agent/upgrade" "$T_W/curl/argv.6" && grep -qx "status=failed" "$T_W/curl/argv.6" && grep -qx "reason=no_sig" "$T_W/curl/argv.6"'
+
+    # 11д. Причины selftest и write в mt_agent_selfupdate
+    printf '#!/bin/bash\necho nope\n' > "$T_W/noselftest.sh"
+    NSIG="r1 $(openssl dgst -sha256 -sign "$T_W/upd.key" "$T_W/noselftest.sh" | openssl base64 -A)"
+    pair; fresh
+    cp "$T_W/noselftest.sh" "$T_W/curl/resp.1.body"; printf '200' > "$T_W/curl/resp.1.code"
+    t_respond 200 "$NSIG"
+    MT_UPDATE_KEYS="r1 $UPUB" mt_agent_selfupdate > "$T_W/out" 2>&1; rc=$?
+    check "selfupdate selftest → rc 2 и reason=selftest" '[ $rc = 2 ] && [ "$MT_UPG_REASON" = selftest ]'
+
+    pair; fresh
+    cp "$T_W/upd.sh" "$T_W/curl/resp.1.body"; printf '200' > "$T_W/curl/resp.1.code"
+    t_respond 200 "$USIG"
+    (
+        mt_agent_refresh() { return 1; }
+        MT_UPDATE_KEYS="r1 $UPUB" mt_agent_selfupdate; r=$?
+        printf '%s' "$MT_UPG_REASON" > "$T_W/upg_reason"
+        exit "$r"
+    ) > "$T_W/out" 2>&1; rc=$?
+    check "selfupdate write → rc 2 и reason=write" '[ $rc = 2 ] && [ "$(cat "$T_W/upg_reason")" = write ]'
+
+    # 11е. Автоустановка openssl при его отсутствии: check_and_install openssl → успешное обновление
+    pair; fresh; rm -f "$T_W/ossl_installed"
+    cp "$T_W/upd.sh" "$T_W/curl/resp.1.body"; printf '200' > "$T_W/curl/resp.1.code"
+    t_respond 200 "$USIG"
+    (
+        command() {
+            if [[ "$1" == -v && "$2" == openssl && ! -e "$T_W/ossl_installed" ]]; then return 1; fi
+            builtin command "$@"
+        }
+        check_and_install() {
+            echo "INSTALL $*" >> "$T_W/calls"
+            [[ "$1" == openssl ]] && : > "$T_W/ossl_installed"
+            return 0
+        }
+        MT_UPDATE_KEYS="r1 $UPUB" mt_agent_selfupdate
+    ) > "$T_W/out" 2>&1; rc=$?
+    check "selfupdate: автоустановка openssl и успех" '[ $rc = 0 ] && grep -qx "INSTALL openssl" "$T_W/calls" && grep -qx "REEXEC" "$T_W/calls"'
+
+    # 11ж. Кулдаун повтора upgrade — 60 с (блокирует через 30 с, пропускает через 61 с, не 3600 с!)
+    pair; fresh
+    t_respond 200 "ok"                               # 1: hello
+    t_respond 200 "upgrade"                          # 2: poll 1
+    t_respond 200 "ok"                               # 3: start
+    # 4: REPO_URL отсутствует → failed download
+    printf '200' > "$T_W/curl/resp.5.code"; printf 'ok\n' > "$T_W/curl/resp.5.body"
+    printf '200' > "$T_W/curl/resp.6.code"; printf 'upgrade\n' > "$T_W/curl/resp.6.body"
+    (
+        _rcalls=0
+        eval "_orig_$(declare -f mt_resp)"
+        mt_resp() { _rcalls=$(( _rcalls + 1 )); (( _rcalls == 3 )) && SECONDS=$(( SECONDS + 30 )); _orig_mt_resp "$@"; }
+        MT_UPDATE_KEYS="r1 $UPUB" MT_AGENT_POLLS=2 mt_agent_main
+    ) > "$T_W/out" 2>&1
+    check "upgrade кулдаун 60 с: повтор через 30 с пропущен" '[ "$(t_calls)" = 6 ] && grep -qx "reason=download" "$T_W/curl/argv.5"'
+
+    pair; fresh
+    t_respond 200 "ok"                               # 1: hello
+    t_respond 200 "upgrade"                          # 2: poll 1
+    t_respond 200 "ok"                               # 3: start
+    # 4: REPO_URL отсутствует → failed download
+    printf '200' > "$T_W/curl/resp.5.code"; printf 'ok\n' > "$T_W/curl/resp.5.body"
+    printf '200' > "$T_W/curl/resp.6.code"; printf 'upgrade\n' > "$T_W/curl/resp.6.body"
+    printf '200' > "$T_W/curl/resp.7.code"; printf 'ok\n' > "$T_W/curl/resp.7.body"
+    cp "$T_W/upd.sh" "$T_W/curl/resp.8.body"; printf '200' > "$T_W/curl/resp.8.code"
+    printf '200' > "$T_W/curl/resp.9.code"; printf '%s\n' "$USIG" > "$T_W/curl/resp.9.body"
+    (
+        _rcalls=0
+        eval "_orig_$(declare -f mt_resp)"
+        mt_resp() { _rcalls=$(( _rcalls + 1 )); (( _rcalls == 3 )) && SECONDS=$(( SECONDS + 61 )); _orig_mt_resp "$@"; }
+        MT_UPDATE_KEYS="r1 $UPUB" MT_AGENT_POLLS=2 mt_agent_main
+    ) > "$T_W/out" 2>&1
+    check "upgrade кулдаун 60 с: повтор через 61 с сработал" '[ "$(t_calls)" = 9 ] && grep -qx "status=start" "$T_W/curl/argv.7" && grep -qx "REEXEC" "$T_W/calls"'
 
     # 12. Слежение за репозиторием при MT_AUTO_UPDATE=1: таймер — самообновление между опросами
     pair; fresh
@@ -193,10 +317,10 @@ check "BBR: enable_bbr_cake вызван"        'grep -qx "BBR" "$T_W/calls"'
 check "BBR: type=done отправлен"           'grep -qx "type=done" "$T_W/curl/argv.2"'
 check "BBR: тесты не запускались"          '! grep -q "^CAPTURE" "$T_W/calls"'
 
-# 14б. Повторный BBR сразу подряд — блокируется отдельным bbr.last
+# 14б. Повторный BBR сразу подряд — блокируется отдельным bbr.last (пауза MT_LIM_GAP=30 с)
 fresh; t_respond 200 "ok"
 mt_agent_job "job Jbbr4444444444444444 bbr_cake" > "$T_W/out" 2>&1
-check "BBR: повтор сразу → local_limit"     '! [ -e "$T_W/calls" ] && grep -qx "reason=local_limit" "$T_W/curl/argv.1"'
+check "BBR: повтор сразу → local_limit (≤30 с)" '! [ -e "$T_W/calls" ] && grep -qx "reason=local_limit" "$T_W/curl/argv.1" && grep -qE "^wait=([1-9]|[12][0-9]|30)$" "$T_W/curl/argv.1"'
 
 # 16. Сразу после BBR идёт обычный тест: BBR не пишет agent.runs и не вызывает лимит
 fresh
@@ -231,27 +355,34 @@ t_respond 200 "ok"                                   # failed no_deliver (не �
 check "revoked в задании → 78, selfremove, без повторного poll" \
     '[ $rc = 78 ] && [ ! -e "$MT_CONF" ] && [ ! -e "$MT_AGENT_UNIT" ] && grep -q "disable multitest-agent" "$T_W/systemctl" && [ "$(grep -lx "wait=25" "$T_W"/curl/argv.* | wc -l)" = 1 ]'
 
-# 18. [MA-9] 200:upgrade не блокирует цикл сна на 300/3600 с и продолжает принимать задания + явный лог без openssl
+# 18. [MA-9] 200:upgrade не блокирует цикл сна, переживает 404 от /v1/agent/upgrade, и ставит/логирует openssl
 pair; fresh; rm -f "$MT_AGENT_DIR/agent.runs" "$T_W/sleeps"
-t_respond 200 "ok"                                   # hello (resp.1)
-t_respond 200 "upgrade"                              # poll 1 (resp.2) → REPO_URL resp.3 отсутствует (код 7 → urc=2)
-printf '200' > "$T_W/curl/resp.4.code"; printf 'job Jupg1111111111111111 ip_region\n' > "$T_W/curl/resp.4.body"
-printf '200' > "$T_W/curl/resp.5.code"; printf 'ok\n' > "$T_W/curl/resp.5.body"
-printf '200' > "$T_W/curl/resp.6.code"; printf 'ok\n' > "$T_W/curl/resp.6.body"
+t_respond 200 "ok"                                   # 1: hello
+t_respond 200 "upgrade"                              # 2: poll 1
+t_respond 404 "not found"                            # 3: /v1/agent/upgrade start (старый бэкенд 404 — не роняет)
+# 4: REPO_URL отсутствует (код 7 → urc=2, reason=download)
+printf '404' > "$T_W/curl/resp.5.code"; printf 'not found\n' > "$T_W/curl/resp.5.body"
+printf '200' > "$T_W/curl/resp.6.code"; printf 'job Jupg1111111111111111 ip_region\n' > "$T_W/curl/resp.6.body"
+printf '200' > "$T_W/curl/resp.7.code"; printf 'ok\n' > "$T_W/curl/resp.7.body"
+printf '200' > "$T_W/curl/resp.8.code"; printf 'ok\n' > "$T_W/curl/resp.8.body"
 (
     sleep() { echo "$1" >> "$T_W/sleeps"; }
     MT_UPDATE_KEYS="r1 AAAA" MT_AGENT_POLLS=2 mt_agent_main
 ) > "$T_W/out" 2>&1
-check "upgrade сбой: нет sleep 300/3600"   '! grep -qE "^(300|3600)$" "$T_W/sleeps" 2>/dev/null'
+check "upgrade сбой: нет sleep 60/300/3600" '! grep -qE "^(60|300|3600)$" "$T_W/sleeps" 2>/dev/null'
+check "upgrade сбой: 404 на upgrade-event, но reason=download ушёл" 'grep -qx "status=start" "$T_W/curl/argv.3" && grep -qx "status=failed" "$T_W/curl/argv.5" && grep -qx "reason=download" "$T_W/curl/argv.5"'
 check "upgrade сбой: следующее задание выполнено" 'grep -q "^CAPTURE run_ip_region" "$T_W/calls"'
 
 pair; fresh
 t_respond 200 "#!/bin/bash"                          # REPO_URL (другой хэш, чем MT_SELF)
 (
     command() { [[ "$1" == -v && "$2" == openssl ]] && return 1; builtin command "$@"; }
-    MT_UPDATE_KEYS="r1 AAAA" mt_agent_selfupdate
+    check_and_install() { echo "INSTALL $*" >> "$T_W/calls"; return 1; }
+    MT_UPDATE_KEYS="r1 AAAA" mt_agent_selfupdate; r=$?
+    printf '%s' "$MT_UPG_REASON" > "$T_W/upg_reason"
+    exit "$r"
 ) > "$T_W/out" 2>&1; rc=$?
-check "selfupdate без openssl: явная ошибка и rc 2" '[ $rc = 2 ] && grep -qF "нет openssl" "$T_W/out"'
+check "selfupdate без openssl: пробует поставить, затем rc 2 и reason=openssl" '[ $rc = 2 ] && grep -qx "INSTALL openssl" "$T_W/calls" && [ "$(cat "$T_W/upg_reason")" = openssl ] && grep -qF "нет openssl" "$T_W/out"'
 
 # 19. [MA-5] Сторож BBR не наследует fd 9 (flock) и убирает временный файл при SIGTERM
 pair; fresh; rm -f "$MT_AGENT_DIR/bbr.last" "$T_W/wd_fd9"

@@ -60,7 +60,7 @@ MT_SYSTEMD="${MT_SYSTEMD:-/run/systemd/system}"
 MT_CLI_BIN="${MT_CLI_BIN:-/usr/local/bin/multitest}"
 MT_AGENT_BIN="${MT_AGENT_BIN:-/usr/local/lib/multitest/multitest}"
 MT_SELF="${MT_SELF:-$0}"
-MT_LIM_GAP=300; MT_LIM_DAY=12; MT_LIM_HEAVY=4     # раз в 5 мин, 12 в сутки, тяжёлых 4
+MT_LIM_GAP=30; MT_LIM_DAY=40; MT_LIM_HEAVY=15     # раз в 30 с, 40 в сутки, тяжёлых 15
 # Фоновое автообновление агента по таймеру: по умолчанию выключено (0).
 # Обновление по кнопке «Обновить агент» из Telegram-бота работает всегда,
 # но принимает только релизы с валидной криптографической подписью (.sig) по MT_UPDATE_KEYS.
@@ -2078,7 +2078,7 @@ mt_agent_hello() {
 # Локальные лимиты: история запусков — в $MT_AGENT_DIR/agent.runs («время тяжёлый»).
 # 0 и «0» — можно; 1 и сколько секунд ждать — нельзя.
 mt_agent_limits() {
-    local f="$MT_AGENT_DIR/agent.runs" now t h last=0 day=0 heavy=0 want=0
+    local f="$MT_AGENT_DIR/agent.runs" now t h last=0 day=0 heavy=0 want=0 oldest_day=0 oldest_heavy=0 wait=0
     printf -v now '%(%s)T' -1
     [[ ",$1," =~ $MT_HEAVY_RE ]] && want=1
     if [[ -f "$f" ]]; then
@@ -2088,13 +2088,25 @@ mt_agent_limits() {
             (( t > last )) && last=$t
             if (( now - t < 86400 )); then
                 day=$(( day + 1 ))
-                [[ "$h" == 1 ]] && heavy=$(( heavy + 1 ))
+                (( oldest_day == 0 || t < oldest_day )) && oldest_day=$t
+                if [[ "$h" == 1 ]]; then
+                    heavy=$(( heavy + 1 ))
+                    (( oldest_heavy == 0 || t < oldest_heavy )) && oldest_heavy=$t
+                fi
             fi
         done < "$f"
     fi
     if (( last > 0 && now - last < MT_LIM_GAP )); then echo $(( MT_LIM_GAP - (now - last) )); return 1; fi
-    if (( day >= MT_LIM_DAY )); then echo 3600; return 1; fi
-    if (( want && heavy >= MT_LIM_HEAVY )); then echo 3600; return 1; fi
+    if (( day >= MT_LIM_DAY )); then
+        wait=$(( oldest_day > 0 ? oldest_day + 86400 - now : 3600 ))
+        (( wait < 60 )) && wait=60
+        echo "$wait"; return 1
+    fi
+    if (( want && heavy >= MT_LIM_HEAVY )); then
+        wait=$(( oldest_heavy > 0 ? oldest_heavy + 86400 - now : 3600 ))
+        (( wait < 60 )) && wait=60
+        echo "$wait"; return 1
+    fi
     echo 0
 }
 
@@ -2102,7 +2114,7 @@ mt_agent_record() {
     local f="$MT_AGENT_DIR/agent.runs" now h=0
     printf -v now '%(%s)T' -1
     [[ ",$1," =~ $MT_HEAVY_RE ]] && h=1
-    { tail -n 49 "$f" 2>/dev/null; printf '%s %s\n' "$now" "$h"; } > "$f.tmp" && mv -f "$f.tmp" "$f"
+    { tail -n 199 "$f" 2>/dev/null; printf '%s %s\n' "$now" "$h"; } > "$f.tmp" && mv -f "$f.tmp" "$f"
 }
 
 # Погасить текущий тест задания: всю группу процессов лидера сессии из script,
@@ -2329,12 +2341,24 @@ mt_agent_main() {
                          if (( SECONDS >= upgrade_next )); then
                              if [[ -z "$MT_UPDATE_KEYS" ]]; then
                                  echo "агент: бот сообщил об обновлении — обновите вручную (multitest --install)"
-                                 upgrade_next=$(( SECONDS + 300 ))
+                                 mt_upgrade_event failed disabled
+                                 upgrade_next=$(( SECONDS + 60 ))
                              else
                                  echo "агент: бот просит обновить multitest"
+                                 mt_upgrade_event start
                                  mt_agent_selfupdate; urc=$?
-                                 (( urc == 1 )) && { echo "агент: репозиторий уже свежий — продолжаю"; upgrade_next=$(( SECONDS + 300 )); }
-                                 (( urc == 2 )) && { echo "агент: обновление не удалось — повтор через час"; upgrade_next=$(( SECONDS + 3600 )); }
+                                 if (( urc == 1 )); then
+                                     echo "агент: репозиторий уже свежий — продолжаю"
+                                     mt_upgrade_event same
+                                     upgrade_next=$(( SECONDS + 60 ))
+                                 elif (( urc == 2 )); then
+                                     echo "агент: обновление не удалось (${MT_UPG_REASON:-unknown}) — повтор через минуту"
+                                     mt_upgrade_event failed "$MT_UPG_REASON"
+                                     upgrade_next=$(( SECONDS + 60 ))
+                                 elif (( urc == 3 )); then
+                                     mt_upgrade_event failed disabled
+                                     upgrade_next=$(( SECONDS + 60 ))
+                                 fi
                              fi
                          fi
                          (( SECONDS - t0 < 2 )) && sleep 2 ;;
@@ -2420,45 +2444,81 @@ mt_verify_update_sig() {
     return "$rc"
 }
 
+# Событие обновления агента: status=start|same|failed, опционально reason=<код>.
+# Best-effort: ошибки и 404 (старый бэкенд) игнорируются, агента не роняет.
+mt_upgrade_event() {
+    local status="${1:-}" reason="${2:-}" tmp
+    [[ -n "$status" ]] || return 0
+    local -a f=( --data-urlencode "status=$status" --data-urlencode "v=$SCRIPT_VERSION" )
+    [[ -n "$reason" ]] && f+=( --data-urlencode "reason=$reason" )
+    tmp=$(umask 077; mktemp) || return 0
+    MT_API_MAXTIME=10 mt_api POST /v1/agent/upgrade "$tmp" "${f[@]}" >/dev/null 2>&1
+    rm -f "$tmp"
+    return 0
+}
+
 # Самообновление агента из репозитория: скачать, проверить откреплённую подпись (.sig) ДО
 # запуска кандидата (mt_agent_ok), заменить копию службы и перезапуститься.
 # 0 — обновились (в проде не возвращается: exec), 1 — без изменений, 2 — ошибка, 3 — выключено.
+# При неудаче пишет код причины в MT_UPG_REASON (disabled|download|openssl|no_sig|bad_sig|selftest|write).
+MT_UPG_REASON=""
 mt_agent_selfupdate() {
     local upd sig h_new h_cur
-    [[ -n "$MT_UPDATE_KEYS" ]] || return 3
-    upd=$(mt_repo_download) || return 2
+    MT_UPG_REASON=""
+    if [[ -z "$MT_UPDATE_KEYS" ]]; then
+        MT_UPG_REASON="disabled"
+        return 3
+    fi
+    if ! upd=$(mt_repo_download); then
+        MT_UPG_REASON="download"
+        return 2
+    fi
     if [[ -f "$MT_SELF" && -s "$MT_SELF" ]]; then
         h_new=$(mt_sha256 "$upd") || h_new=""
         h_cur=$(mt_sha256 "$MT_SELF") || h_cur=""
-        if [[ -n "$h_new" && "$h_new" == "$h_cur" ]]; then
-            rm -f "$upd"; return 1
+        if [[ -n "$h_new" && "$h_new" == "$h_cur" ]] || { [[ -z "$h_new" ]] && cmp -s "$upd" "$MT_SELF" 2>/dev/null; }; then
+            rm -f "$upd"; MT_UPG_REASON=""; return 1
         fi
     fi
     if ! command -v openssl >/dev/null 2>&1; then
+        check_and_install openssl >/dev/null 2>&1
+    fi
+    if ! command -v openssl >/dev/null 2>&1; then
         rm -f "$upd"
+        MT_UPG_REASON="openssl"
         echo "агент: нет openssl — проверка подписи обновления невозможна (установите пакет openssl)"
         return 2
     fi
     if ! sig=$(mt_repo_download_url "${REPO_URL}.sig"); then
         rm -f "$upd"
+        MT_UPG_REASON="no_sig"
         echo "агент: не найдена подпись обновления (${REPO_URL}.sig) — отклонено"
         return 2
     fi
     if ! mt_verify_update_sig "$upd" "$sig"; then
         rm -f "$upd" "$sig"
+        MT_UPG_REASON="bad_sig"
         echo "агент: подпись обновления не прошла проверку — отклонено"
         return 2
     fi
     rm -f "$sig"
-    if mt_agent_ok "$upd" && mt_agent_refresh "$upd"; then
-        [[ -f "$MT_CLI_BIN" && -w "${MT_CLI_BIN%/*}" ]] && mt_put "$upd" "$MT_CLI_BIN"
+    if ! mt_agent_ok "$upd"; then
         rm -f "$upd"
-        echo "агент: скрипт обновлён из репозитория — перезапускаюсь"
-        mt_agent_reexec   # в проде не возвращается (exec / systemctl restart)
-        return 0          # в тестах reexec подменён — считаем успехом
+        MT_UPG_REASON="selftest"
+        echo "агент: обновление не прошло самопроверку — отклонено"
+        return 2
     fi
+    if ! mt_agent_refresh "$upd"; then
+        rm -f "$upd"
+        MT_UPG_REASON="write"
+        echo "агент: не удалось записать обновление — отклонено"
+        return 2
+    fi
+    [[ -f "$MT_CLI_BIN" && -w "${MT_CLI_BIN%/*}" ]] && mt_put "$upd" "$MT_CLI_BIN"
     rm -f "$upd"
-    return 2
+    echo "агент: скрипт обновлён из репозитория — перезапускаюсь"
+    mt_agent_reexec   # в проде не возвращается (exec / systemctl restart)
+    return 0          # в тестах reexec подменён — считаем успехом
 }
 
 # <источник> <куда>: копия 755 через переименование — bash, который уже читает старый файл,
@@ -2715,10 +2775,18 @@ mt_agent_uninstall() {
 # Что значит «да» в вопросе привязки (его задаёт mt_tg_pair): сводки и запуск тестов из
 # Telegram — что служба может и чего не может. Данных бэкенда здесь нет — echo -e можно.
 mt_agent_terms() {
+    local gap_txt
+    if (( MT_LIM_GAP < 60 )); then
+        gap_txt="${MT_LIM_GAP} с"
+    elif (( MT_LIM_GAP % 60 == 0 )); then
+        gap_txt="$(( MT_LIM_GAP / 60 )) мин"
+    else
+        gap_txt="$(( MT_LIM_GAP / 60 )) мин $(( MT_LIM_GAP % 60 )) с"
+    fi
     echo ""
     echo -e "  ${BOLD}«Да» — привязка и запуск тестов прямо из Telegram${NC}"
     echo -e "  Сводки мультитеста будут приходить в Telegram, а служба multitest-agent — брать у бота"
-    echo -e "  задания и запускать ${BOLD}только${NC} тесты Multitest: не чаще раза в $(( MT_LIM_GAP / 60 )) мин, до ${MT_LIM_DAY} прогонов"
+    echo -e "  задания и запускать ${BOLD}только${NC} тесты Multitest: не чаще раза в ${gap_txt}, до ${MT_LIM_DAY} прогонов"
     echo -e "  в сутки, тяжёлых (YABS, iPerf3, bench.sh) — до ${MT_LIM_HEAVY}. Кроме тестов служба может ${BOLD}исключительно${NC}"
     echo -e "  включить BBR + Cake и обновить сам скрипт по кнопке в боте (только с проверкой цифровой"
     echo -e "  подписи релиза; фоновое автообновление выключено). Больше ничего в системе она не меняет"
