@@ -83,4 +83,28 @@ fresh; rm -f "$T_W/steps"; t_respond 200 "ok $PID $TOK 0"; mt_proof_start
 t_respond 200 "ok queued 0"; t_respond 200 "failed render"
 MT_IMGDB=0 render_album_summary > "$T_W/out" 2>&1
 check "не нарисовал — как раньше: свои картинки"  'grep -qx BUILD "$T_W/steps" && grep -qF "Без подписи" "$T_W/out"'
+
+# 8. [MA-10] постоянные 4xx и 200:revoked на status — мгновенный отказ, не 5 минут ожидания и не tg.ok
+for st_case in "404:err not_found" "401:err auth" "403:err forbidden" "409:err ip" "410:deleted" "200:revoked"; do
+    sc="${st_case%%:*}"; sb="${st_case#*:}"
+    fresh; t_respond 200 "ok $PID $TOK 0"; mt_proof_start
+    t_respond 200 "ok queued 0"; t_respond "$sc" "$sb"
+    step_proof_finish; rc=$?
+    check "status $sc:$sb → мгновенный отказ без tg.ok" \
+        '[ $rc = 1 ] && [ "$(t_calls)" = 3 ] && [ -s "$SUMMARY_DIR/proof/fail" ] && [ ! -e "$SUMMARY_DIR/tg.ok" ] && [ ! -e "$SUMMARY_DIR/proof/slow" ]'
+done
+
+# 9. [MA-7] MT_IMGDB=0 при падении step_build_pages НЕ утекает в step_upload (публичный хостинг)
+step_render_deps() { return 0; }
+step_build_svg()   { printf '<svg/>' > "$SUMMARY_DIR/summary.svg"; return 0; }
+step_render_png()  { return 1; }
+step_upload()      { echo UPLOAD >> "$T_W/steps"; return 0; }
+step_build_pages() { echo BUILD >> "$T_W/steps"; printf 'v\0371\n' > "$SUMMARY_DIR/summary.txt"; return 1; }
+step_tg_deliver()  { echo DELIVER >> "$T_W/steps"; return 1; }
+fresh; rm -f "$T_W/steps"
+MT_ALBUM=1 MT_IMGDB=0 render_and_upload_summary > "$T_W/out" 2>&1
+check "MT_IMGDB=0 + сбой альбома: публичный аплоад не вызван" 'grep -qx BUILD "$T_W/steps" && ! grep -qx UPLOAD "$T_W/steps"'
+fresh; rm -f "$T_W/steps"
+MT_ALBUM=0 MT_IMGDB=0 render_and_upload_summary > "$T_W/out" 2>&1
+check "MT_IMGDB=0 + MT_ALBUM=0: публичный аплоад не вызван" '! grep -qx UPLOAD "$T_W/steps"'
 t_finish

@@ -8,6 +8,7 @@ MULTITEST_TEST=1 source "$T_ROOT/multitest.sh" ""
 t_fake_curl
 MT_STATE_DIR="$T_W/state"; MT_CONF="$MT_STATE_DIR/agent.conf"
 MT_AGENT_DIR="$T_W/agent"; MT_SYSTEMD="$T_W/systemd"; MT_LOCK_FILE="$T_W/lock"
+MT_CONTAINER=0
 MT_AGENT_UNIT="$T_W/unit/multitest-agent.service"
 MT_CLI_BIN="$T_W/usr/bin/multitest"; MT_AGENT_BIN="$T_W/usr/lib/multitest/multitest"
 mkdir -p "$MT_AGENT_DIR" "$T_W/unit" "$MT_SYSTEMD" "$T_W/usr/bin"
@@ -52,7 +53,9 @@ mt_agent_install > "$T_W/out" 2>&1; rc=$?
 check "агент: установлен"                              '[ $rc = 0 ] && grep -q "enable --now multitest-agent" "$T_W/systemctl"'
 check "агент: своя копия и команда multitest"          'same "$MT_AGENT_BIN" "$T_W/new.sh" && same "$MT_CLI_BIN" "$T_W/new.sh" && [ -x "$MT_AGENT_BIN" ]'
 check "unit: копия службы, stdin=null, потолок журнала" 'unit_ok'
-check "unit: SHELL и рабочий каталог"                  'grep -q "^Environment=SHELL=/bin/bash HOME=$MT_AGENT_DIR/work " "$MT_AGENT_UNIT" && grep -qx "WorkingDirectory=$MT_AGENT_DIR/work" "$MT_AGENT_UNIT" && grep -qx "ProtectHome=yes" "$MT_AGENT_UNIT" && grep -qx "PrivateTmp=yes" "$MT_AGENT_UNIT"'
+check "unit: SHELL и рабочий каталог"                  'grep -q "^Environment=SHELL=/bin/bash HOME=$MT_AGENT_DIR/work " "$MT_AGENT_UNIT" && grep -qx "WorkingDirectory=$MT_AGENT_DIR/work" "$MT_AGENT_UNIT" && grep -qx "ProtectHome=yes" "$MT_AGENT_UNIT" && grep -qx "PrivateTmp=yes" "$MT_AGENT_UNIT" && grep -qx "TasksMax=1024" "$MT_AGENT_UNIT" && ! grep -q "^MemoryMax=" "$MT_AGENT_UNIT"'
+u_ct=$(MT_CONTAINER=1 mt_agent_unit)
+check "unit: контейнер пропускает mount-ns"            'printf "%s\n" "$u_ct" | grep -qx "TasksMax=1024" && ! printf "%s\n" "$u_ct" | grep -qE "^(ProtectHome|PrivateTmp|ProtectKernelLogs|ProtectControlGroups|RestrictNamespaces|MemoryMax)="'
 fresh; MT_SELF="$T_W/old.sh"
 mt_agent_install > "$T_W/out" 2>&1; rc=$?
 check "агент из 2.0 — отказ, ничего не записано"       '[ $rc != 0 ] && [ ! -e "$MT_AGENT_UNIT" ] && [ ! -e "$MT_AGENT_BIN" ] && [ ! -e "$T_W/systemctl" ]'
@@ -90,6 +93,30 @@ fresh; MT_SELF="/dev/fd/63"; t_respond 200 "$(cat "$T_W/old.sh")"
 mt_install > "$T_W/out" 2>&1; rc=$?
 check "--install из pipe: скачанная 2.0 — отказ"        '[ $rc != 0 ] && [ ! -e "$MT_CLI_BIN" ] && [ "$(t_calls)" = 1 ]'
 
+# [MA-4] multitest --install из уже установленного $MT_CLI_BIN качает свежий REPO_URL (+ .sig)
+if command -v openssl >/dev/null 2>&1; then
+    openssl ecparam -name prime256v1 -genkey -noout -out "$T_W/inst.key" 2>/dev/null
+    IPUB=$(openssl ec -in "$T_W/inst.key" -pubout -outform DER 2>/dev/null | openssl base64 -A)
+    cp "$T_W/new.sh" "$T_W/fresh_upd.sh"
+    echo "# installed-from-repo" >> "$T_W/fresh_upd.sh"
+    ISIG="r1 $(openssl dgst -sha256 -sign "$T_W/inst.key" "$T_W/fresh_upd.sh" | openssl base64 -A)"
+
+    fresh; MT_SELF="$T_W/new.sh"; mt_agent_install >/dev/null 2>&1
+    rm -rf "$T_W/curl" "$T_W/systemctl"; mkdir -p "$T_W/curl"
+    cp "$T_W/fresh_upd.sh" "$T_W/curl/resp.1.body"; printf '200' > "$T_W/curl/resp.1.code"
+    t_respond 200 "$ISIG"
+    MT_SELF="$MT_CLI_BIN" MT_UPDATE_KEYS="r1 $IPUB" mt_install > "$T_W/out" 2>&1; rc=$?
+    check "--install из CLI: скачан REPO_URL + .sig"       '[ $rc = 0 ] && grep -q "installed-from-repo" "$MT_CLI_BIN" && grep -q "installed-from-repo" "$MT_AGENT_BIN" && grep -qxF "$REPO_URL" "$T_W/curl/argv.1" && grep -qxF "${REPO_URL}.sig" "$T_W/curl/argv.2"'
+
+    # Поддельный скрипт с битой подписью при MT_SELF=$MT_CLI_BIN отклоняется до mt_agent_ok
+    rm -rf "$T_W/curl"; mkdir -p "$T_W/curl"
+    printf '#!/bin/bash\ntouch %s/pwn_inst\necho agent-ok\n' "$T_W" > "$T_W/evil_inst.sh"
+    cp "$T_W/evil_inst.sh" "$T_W/curl/resp.1.body"; printf '200' > "$T_W/curl/resp.1.code"
+    t_respond 200 "$ISIG"
+    MT_SELF="$MT_CLI_BIN" MT_UPDATE_KEYS="r1 $IPUB" mt_install > "$T_W/out" 2>&1; rc=$?
+    check "--install из CLI: битая подпись отклонена"      '[ $rc != 0 ] && [ ! -e "$T_W/pwn_inst" ] && grep -q "installed-from-repo" "$MT_CLI_BIN"'
+fi
+
 # 5. Старый unit (ExecStart=/usr/local/bin/multitest) — агент сам переезжает в свою копию
 fresh; cp "$T_W/new.sh" "$MT_CLI_BIN"; MT_SELF="$MT_CLI_BIN"
 printf '[Service]\nExecStart=%s --agent\nStandardInput=null\n' "$MT_CLI_BIN" > "$MT_AGENT_UNIT"
@@ -109,4 +136,24 @@ check "новая версия — служба обновлена"             
 cp "$T_W/old.sh" "$MT_CLI_BIN"; rm -f "$T_W/systemctl"
 mt_agent_sync
 check "2.0 в /usr/local/bin — служба не тронута"       'same "$MT_AGENT_BIN" "$T_W/new.sh" && [ ! -e "$T_W/systemctl" ]'
+
+# [MA-3] mt_ver_lt и запрет отката самообновлённого агента более старым CLI
+check "mt_ver_lt: 3.3 < 3.4 и 3.9 < 3.10"             'mt_ver_lt 3.3 3.4 && mt_ver_lt 3.9 3.10 && mt_ver_lt 3.3 3.3.1'
+check "mt_ver_lt: !(3.10 < 3.9) и !(3.3 < 3.3)"       '! mt_ver_lt 3.10 3.9 && ! mt_ver_lt 3.3 3.3 && ! mt_ver_lt 3.4 3.3'
+
+fresh; MT_SELF="$T_W/new.sh"; mt_agent_install >/dev/null 2>&1
+sed 's/^SCRIPT_VERSION="3\.4"/SCRIPT_VERSION="3.5"/' "$T_W/new.sh" > "$T_W/v35.sh"
+cp "$T_W/v35.sh" "$MT_AGENT_BIN"; MT_SELF="$MT_CLI_BIN"; rm -f "$T_W/systemctl"
+mt_agent_sync
+check "sync не откатывает 3.5 на 3.4"                  'same "$MT_AGENT_BIN" "$T_W/v35.sh" && [ ! -e "$T_W/systemctl" ]'
+
+# Та же версия, но копия агента новее по mtime и unit не менялся — тоже без отката
+fresh; MT_SELF="$T_W/new.sh"; mt_agent_install >/dev/null 2>&1
+cp "$T_W/new.sh" "$T_W/newer_same.sh"; echo "# self-updated-patch" >> "$T_W/newer_same.sh"
+cp "$T_W/newer_same.sh" "$MT_AGENT_BIN"
+touch -t 202501010000 "$MT_CLI_BIN"
+touch -t 202601010000 "$MT_AGENT_BIN"
+MT_SELF="$MT_CLI_BIN"; rm -f "$T_W/systemctl"
+mt_agent_sync
+check "sync не откатывает более свежий mtime той же версии" 'same "$MT_AGENT_BIN" "$T_W/newer_same.sh" && [ ! -e "$T_W/systemctl" ]'
 t_finish

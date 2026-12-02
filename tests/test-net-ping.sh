@@ -74,4 +74,83 @@ check "страница: подпись секции с ping"          'grep -q 
 sed -i "s/${US}[^${US}]*\$//" "$T_W/run_bench_sh.services"   # старый формат: без поля пинга
 page run_bench_sh
 check "без пинга: ни пилюль, ни «ping ·»"        '! grep -q " ms<" "$T_W/run_bench_sh.svg" && grep -q ">Мбит/с · шкала 1000<" "$T_W/run_bench_sh.svg"'
+
+# strip_ansi: DEC private CSI (?12l/?25h из tput cnorm в censorcheck.tlab.pw) и \e(B (tput sgr0)
+{
+    printf '\r\033[K\033[?12l\033[?25hfacebook.com              \033[3;32mOK\033[0m ✓TLS\r\n'
+    printf 'instagram.com             \033[3;31mBLOCKED\033[0m (\033[33mDPI\033[0m) \033(B✗TLS\r\n'
+} | parse run_censorcheck_tlab
+check "strip_ansi: tput cnorm не теряет первый домен tlab" 'grep -q "^chip${US}facebook.com${US}facebook${US}ok${US}" "$T_W/run_censorcheck_tlab.services"'
+check "strip_ansi: нет артефактов [?25h и (B" '! grep -qE "\[\?25|\(B" "$T_W/run_censorcheck_tlab.services"'
+
+# Dual-stack IPQuality: второй блок (IPv6) не перетирает медиа-статусы IPv4 и не дублирует Risk Score
+{
+    echo "3. Risk Score"
+    echo "IP2Location:    0|VeryLow"
+    echo "Scamalytics:    0|VeryLow"
+    echo "5. Accessibility check for media and AI services"
+    echo "Service:       TikTok   Netflix  ChatGPT"
+    echo "Status:         Yes      Yes      Yes"
+    echo "Region:         [DE]     [DE]     [DE]"
+    echo "3. Risk Score"
+    echo "IP2Location:    99|VeryHigh"
+    echo "Scamalytics:    99|VeryHigh"
+    echo "5. Accessibility check for media and AI services"
+    echo "Service:       TikTok   Netflix  ChatGPT"
+    echo "Status:         Block    Block    Block"
+    echo "Region:"
+} | parse run_ip_quality
+check "IPQuality dual-stack: Risk Score без дублей" '[ "$(grep -c "^chip${US}IP2Location${US}" "$T_W/run_ip_quality.services")" = 1 ] && grep -q "^chip${US}IP2Location${US}${US}ok${US}0 · VeryLow${US}" "$T_W/run_ip_quality.services"'
+check "IPQuality dual-stack: медиа IPv4 не затёрты IPv6" 'grep -q "^chip${US}Netflix${US}netflix${US}ok${US}DE${US}" "$T_W/run_ip_quality.services" && ! grep -q "^chip${US}Netflix${US}netflix${US}bad${US}" "$T_W/run_ip_quality.services"'
+
+# capture_test: передаёт SHELL=bash в script -q -c даже при SHELL=/bin/sh у вызывающего
+(
+    SCRIPT_CAPTURE=util
+    SHELL=/bin/sh
+    script() { printf '%s\n' "$SHELL" > "$T_W/cap.shell"; }
+    capture_test run_ip_region "$T_W/cap.log"
+)
+check "capture_test: ставит bash в SHELL для script -c" 'grep -q "bash" "$T_W/cap.shell"'
+
+# mt_pkg_for и test_deps: корректные имена пакетов и зависимостей тестов
+check "mt_pkg_for: dig/column/nc по пакетным менеджерам" \
+    '[ "$(mt_pkg_for apt dig)" = dnsutils ] && [ "$(mt_pkg_for dnf dig)" = bind-utils ] && [ "$(mt_pkg_for apk dig)" = bind-tools ] && [ "$(mt_pkg_for pacman dig)" = bind ] && [ "$(mt_pkg_for apt column)" = bsdextrautils ] && [ "$(mt_pkg_for apk column)" = util-linux ] && [ "$(mt_pkg_for apt nc)" = netcat-openbsd ] && [ "$(mt_pkg_for dnf nc)" = nmap-ncat ] && [ "$(mt_pkg_for pacman nc)" = openbsd-netcat ]'
+check "test_deps: jq/dig/column/openssl/bc/nc/wget на месте" \
+    '[[ " $(test_deps run_ip_region) " == *" jq "* ]] && [[ " $(test_deps run_censorcheck_geoblock) " == *" dig "* ]] && [[ " $(test_deps run_ip_quality) " == *" jq "* ]] && [[ " $(test_deps run_bench_sh) " == *" wget "* ]]'
+
+# mt_local_facts / mt_net_facts: bare-metal virt (none + rc=1), df -Ph, валидация IPv6
+(
+    systemd-detect-virt() { echo "none"; return 1; }
+    df() { printf '%s\n' "$*" > "$T_W/df.args"; printf 'Filesystem Size Used Avail Use%% Mounted\n/dev/mapper/vg-root 40G 4G 36G 10%% /\n'; }
+    mt_local_facts
+    printf '%s' "$SYS_VIRT" > "$T_W/virt.out"
+    printf '%s' "$SYS_DISK" > "$T_W/disk.out"
+)
+check "mt_local_facts: bare-metal SYS_VIRT = none (без unknown)" '[ "$(cat "$T_W/virt.out")" = "none" ]'
+check "mt_local_facts: df вызывается с -Ph" 'grep -q -- "-Ph" "$T_W/df.args" && [ "$(cat "$T_W/disk.out")" = "40G · 10%" ]'
+(
+    curl() {
+        [[ " $* " == *"ipinfo.io"* ]] && { printf '{"country":"NL","city":"Amsterdam","org":"AS1 Demo"}'; return 0; }
+        [[ " $* " == *" -fs6 "* ]] && { printf 'error code: 1015'; return 0; }
+        printf '203.0.113.10'
+    }
+    mt_net_facts
+    printf '%s|%s' "$SYS_IP4" "$SYS_IP6" > "$T_W/net.out"
+)
+check "mt_net_facts: отвергает текст ошибки с двоеточием как IPv6" '[ "$(cat "$T_W/net.out")" = "203.0.113.10|" ]'
+(
+    curl() {
+        [[ " $* " == *"ipinfo.io"* ]] && { printf '{"country":"DE"}'; return 0; }
+        [[ " $* " == *" -fs6 "* ]] && { printf '2001:db8:4f8::2'; return 0; }
+        return 7
+    }
+    mt_net_facts
+    printf '%s|%s' "$SYS_IP4" "$SYS_IP6" > "$T_W/net6.out"
+)
+check "mt_net_facts: принимает валидный IPv6 на IPv6-only" '[ "$(cat "$T_W/net6.out")" = "|2001:db8:4f8::2" ]'
+(
+    curl() { [[ " $* " == *" -fsS4 "* ]] && return 7; return 0; }
+    printf '%s' "$(mt_ipquality_family)" > "$T_W/fam6.out"
+)
+check "mt_ipquality_family: выбирает -6 на IPv6-only" '[ "$(cat "$T_W/fam6.out")" = "-6" ]'
 t_finish

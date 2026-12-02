@@ -75,5 +75,43 @@ runall=$(grep -c 'recommend_bbr_cake; break' "$SRC")
 check "меню: пункты 5,6,8"             '[ "$menu" = 3 ]'
 check "run_all: один вызов с break"      '[ "$runall" = 1 ]'
 
+echo "S8: enable_bbr_cake не оставляет сломанный 99-bbr-cake.conf при отсутствии cake"
+out=$(MULTITEST_TEST=1 bash -c '
+    source "$1"
+    BBR_CONF="$2/99-bbr-cake.conf"
+    modprobe() { return 1; }
+    CUR_CC=cubic; CUR_QD=fq_codel
+    sysctl() {
+        case "$1:$2" in
+            -n:net.ipv4.tcp_congestion_control) echo "$CUR_CC" ;;
+            -n:net.core.default_qdisc)          echo "$CUR_QD" ;;
+            -w:net.ipv4.tcp_congestion_control=bbr) CUR_CC=bbr; return 0 ;;
+            -w:net.core.default_qdisc=cake)     return 1 ;;
+        esac
+    }
+    echo "stale" > "$BBR_CONF"
+    enable_bbr_cake >/dev/null 2>&1
+    [[ ! -e "$BBR_CONF" ]] && echo "CLEAN_PARTIAL"
+' _ "$SRC" "$WORK" 2>&1)
+check "при частичной неудаче (нет cake) файл конфига удалён" '[ "$out" = "CLEAN_PARTIAL" ]'
+
+out=$(MULTITEST_TEST=1 bash -c '
+    source "$1"
+    BBR_CONF="$2/99-bbr-cake.conf"
+    modprobe() { return 0; }
+    CUR_CC=cubic; CUR_QD=fq_codel
+    sysctl() {
+        case "$1:$2" in
+            -n:net.ipv4.tcp_congestion_control) echo "$CUR_CC" ;;
+            -n:net.core.default_qdisc)          echo "$CUR_QD" ;;
+            -w:net.ipv4.tcp_congestion_control=bbr) CUR_CC=bbr; return 0 ;;
+            -w:net.core.default_qdisc=cake)     CUR_QD=cake; return 0 ;;
+        esac
+    }
+    enable_bbr_cake >/dev/null 2>&1
+    grep -qx "net.core.default_qdisc=cake" "$BBR_CONF" && grep -qx "net.ipv4.tcp_congestion_control=bbr" "$BBR_CONF" && echo "SAVED_OK"
+' _ "$SRC" "$WORK" 2>&1)
+check "при успехе BBR+Cake файл конфига записан" '[ "$out" = "SAVED_OK" ]'
+
 echo ""
 [ $fail -eq 0 ] && echo "ВСЕ ПРОВЕРКИ ПРОЙДЕНЫ" || { echo "ЕСТЬ ОШИБКИ"; exit 1; }

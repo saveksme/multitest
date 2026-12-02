@@ -4,10 +4,9 @@
 #  Multitest — интерактивный скрипт диагностики сервера
 # ============================================================
 
-SCRIPT_VERSION="3.3"
-# Откуда --install и подсказки качают скрипт. Версия 3 (бот, агент) пока живёт в этой ветке,
-# в master — 2.0 без агента: её ставить нельзя. При слиянии в master вернуть master.
-REPO_URL="https://raw.githubusercontent.com/saveksme/multitest/dev-material-summary/multitest.sh"
+SCRIPT_VERSION="3.4"
+# Откуда --install, обновления и подсказки качают скрипт.
+REPO_URL="https://raw.githubusercontent.com/saveksme/multitest/master/multitest.sh"
 
 # Цвета. ANSI-C quoting: внутри уже настоящий ESC, а не текст «\033». Так его
 # одинаково печатают и `echo -e`, и `printf '%s'` — без переинтерпретации, из-за
@@ -294,15 +293,43 @@ detect_pkg_manager() {
     fi
 }
 
+# Имя пакета в пакетном менеджере для логического имени утилиты.
+# Если имя пакета явно передано в check_and_install вторым аргументом (напр.
+# librsvg2-bin), оно проходит как есть.
+mt_pkg_for() {
+    local pm="$1" name="$2"
+    case "$pm:$name" in
+        apt:dig)                                        echo "dnsutils" ;;
+        dnf:dig|yum:dig)                                echo "bind-utils" ;;
+        apk:dig)                                        echo "bind-tools" ;;
+        pacman:dig)                                     echo "bind" ;;
+        apt:column)                                     echo "bsdextrautils" ;;
+        dnf:column|yum:column|apk:column|pacman:column) echo "util-linux" ;;
+        apt:nc|apk:nc)                                  echo "netcat-openbsd" ;;
+        dnf:nc|yum:nc)                                  echo "nmap-ncat" ;;
+        pacman:nc)                                      echo "openbsd-netcat" ;;
+        *)                                              echo "$name" ;;
+    esac
+}
+
 install_package() {
-    local pkg="$1"
-    local pm
+    local name="$1"
+    local pm pkg
     pm=$(detect_pkg_manager)
+    pkg=$(mt_pkg_for "$pm" "$name")
 
     echo -e "${YELLOW}Устанавливаю ${pkg}...${NC}"
 
     case "$pm" in
-        apt)     DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg" ;;
+        apt)
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
+            if [[ "$name" == "column" ]]; then
+                DEBIAN_FRONTEND=noninteractive apt-get install -y bsdextrautils \
+                    || DEBIAN_FRONTEND=noninteractive apt-get install -y bsdmainutils
+            else
+                DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg"
+            fi
+            ;;
         dnf)     dnf install -y -q "$pkg" ;;
         yum)     yum install -y -q "$pkg" ;;
         apk)     apk add --quiet "$pkg" ;;
@@ -334,12 +361,18 @@ check_and_install() {
 # Что нужно конкретному тесту. Пустая строка — тест ничего сверх базы не требует.
 test_deps() {
     case "$1" in
-        run_ip_region|run_censorcheck_geoblock|run_censorcheck_dpi|run_censorcheck_tlab|run_bench_sh)
-            echo "wget" ;;
-        run_iperf3_ru)
-            echo "wget iperf3 jq" ;;
-        run_yabs|run_ip_check_place|run_ip_quality|run_ping_map)
+        run_ip_region)
+            echo "jq column" ;;
+        run_censorcheck_geoblock|run_censorcheck_dpi)
+            echo "dig jq column openssl" ;;
+        run_censorcheck_tlab|run_yabs|run_ping_map|run_tspu_check)
             echo "curl" ;;
+        run_iperf3_ru)
+            echo "iperf3 jq" ;;
+        run_ip_check_place|run_ip_quality)
+            echo "curl jq bc nc dig" ;;
+        run_bench_sh)
+            echo "wget" ;;
         run_sysbench_cpu)
             echo "sysbench" ;;
     esac
@@ -392,6 +425,17 @@ mt_sha256() {
     fi
 }
 
+# Загрузка файла по HTTPS через wget (совместимо с BusyBox wget, где нет --https-only).
+mt_wget_https() {
+    local url="$1" dst="$2"
+    [[ "$url" == https://* ]] || return 1
+    if wget --help 2>&1 | grep -q -- --https-only; then
+        wget --https-only -T 30 -qO "$dst" "$url" 2>/dev/null
+    else
+        wget -T 30 -qO "$dst" "$url" 2>/dev/null
+    fi
+}
+
 # Скачать внешний скрипт во временный файл (0600) по HTTPS, сверить SHA-256 и выполнить.
 # Исключает выполнение недокачанного или подменённого скрипта (pipe-to-bash / компрометация ветки).
 # Использование: mt_run_remote_script <название> <https-url> <sha256> [-- args...]
@@ -399,12 +443,16 @@ mt_run_remote_script() {
     local name="$1" url="$2" want="$3" tmp got rc=1
     shift 3
     [[ "${1:-}" == "--" ]] && shift
+    if [[ "$url" != https://* ]]; then
+        echo -e "  ${RED}[${name}] Разрешены только HTTPS-адреса.${NC}"
+        return 1
+    fi
     tmp=$(umask 077; mktemp) || { echo -e "  ${RED}[${name}] Не удалось создать временный файл.${NC}"; return 1; }
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL --proto =https --proto-redir =https --connect-timeout 10 --max-time 60 \
             "$url" -o "$tmp" 2>/dev/null
     elif command -v wget >/dev/null 2>&1; then
-        wget --https-only --timeout=30 -qO "$tmp" "$url" 2>/dev/null
+        mt_wget_https "$url" "$tmp"
     else
         rm -f "$tmp"
         echo -e "  ${RED}[${name}] Нужен curl или wget.${NC}"
@@ -435,9 +483,25 @@ mt_run_remote_script() {
     return "$rc"
 }
 
+# Семейство IP для xykt/IPQuality: по умолчанию -4 (иначе на dual-stack печатает
+# два отчёта подряд), на IPv6-only — -6.
+mt_ipquality_family() {
+    if curl -fsS4 --connect-timeout 4 --max-time 6 https://ifconfig.me >/dev/null 2>&1 \
+        || curl -fsS4 --connect-timeout 4 --max-time 6 https://api.ipify.org >/dev/null 2>&1; then
+        printf '%s' "-4"
+    elif curl -fsS6 --connect-timeout 4 --max-time 6 https://ifconfig.me >/dev/null 2>&1 \
+        || curl -fsS6 --connect-timeout 4 --max-time 6 https://api6.ipify.org >/dev/null 2>&1; then
+        printf '%s' "-6"
+    else
+        printf '%s' "-4"
+    fi
+}
+
 run_ip_region() {
     print_separator "IP Region"
     check_and_install curl
+    check_and_install jq
+    check_and_install column
     mt_run_remote_script "IP Region" \
         "https://raw.githubusercontent.com/Davoyan/ipregion/e2c6c83bdc90010d13bc5f9c747e3b77fa660791/ipregion.sh" \
         "17eb73e776f7ab292e30f12223a78c8f25a0ed6808e8204434d122f06e4b4b0e"
@@ -446,6 +510,10 @@ run_ip_region() {
 run_censorcheck_geoblock() {
     print_separator "Censorcheck — проверка геоблока"
     check_and_install curl
+    check_and_install dig
+    check_and_install jq
+    check_and_install column
+    check_and_install openssl
     mt_run_remote_script "Censorcheck" \
         "https://raw.githubusercontent.com/vernette/censorcheck/b8a14ded7d46d65f55d1c62f6d2ee9c869290d9e/censorcheck.sh" \
         "ee5f705ca900e74496bcde03fa21ca03a05a8641ef2bc8b167c48010f55f4b47" \
@@ -455,6 +523,10 @@ run_censorcheck_geoblock() {
 run_censorcheck_dpi() {
     print_separator "Censorcheck — DPI (серверы РФ)"
     check_and_install curl
+    check_and_install dig
+    check_and_install jq
+    check_and_install column
+    check_and_install openssl
     mt_run_remote_script "Censorcheck" \
         "https://raw.githubusercontent.com/vernette/censorcheck/b8a14ded7d46d65f55d1c62f6d2ee9c869290d9e/censorcheck.sh" \
         "ee5f705ca900e74496bcde03fa21ca03a05a8641ef2bc8b167c48010f55f4b47" \
@@ -491,17 +563,25 @@ run_yabs() {
 run_ip_check_place() {
     print_separator "IP Check Place — блокировки зарубежными сервисами"
     check_and_install curl
-    # -E: английский + полный прогон без меню; -n: не ставить зависимости молча;
+    check_and_install jq
+    check_and_install bc
+    check_and_install nc
+    check_and_install dig
+    # -E: английский + полный прогон без меню; -n: зависимости уже поставили сами;
+    # -4/-6: один стек, чтобы dual-stack не печатал два отчёта подряд;
     # </dev/null: под псевдо-TTY от `script` тулза иначе может зависнуть на read
+    local fam
+    fam=$(mt_ipquality_family)
     mt_run_remote_script "IP Check Place" \
         "https://raw.githubusercontent.com/xykt/IPQuality/625a7750e34ab10f5f70c9f806e654f6d066ad9a/ip.sh" \
         "5dd9e105cbf39bcbcf4143339ae9c2a6335a123690135097847e8b39b9c2a8ea" \
-        -- -E -n </dev/null
+        -- -E -n "$fam" </dev/null
 }
 
 run_bench_sh() {
     print_separator "bench.sh — параметры сервера и скорость"
     check_and_install curl
+    check_and_install wget
     mt_run_remote_script "bench.sh" \
         "https://raw.githubusercontent.com/teddysun/across/fdb40962837b2e24bc94b87c2b1786ad2308489a/bench.sh" \
         "fbc7d7ec27f59939ba798f456ed3d31931c6d3d4604a63e6d563b19a4974ae04"
@@ -510,12 +590,18 @@ run_bench_sh() {
 run_ip_quality() {
     print_separator "IPQuality"
     check_and_install curl
+    check_and_install jq
+    check_and_install bc
+    check_and_install nc
+    check_and_install dig
     # БЫЛО -EI: флаг -I = интерактивное меню, которое зависало под `script`.
-    # -E -n + </dev/null — полный отчёт без меню и без запросов ввода.
+    # -E -n + -4/-6 + </dev/null — полный отчёт по одному стеку без меню и запросов ввода.
+    local fam
+    fam=$(mt_ipquality_family)
     mt_run_remote_script "IPQuality" \
         "https://raw.githubusercontent.com/xykt/IPQuality/625a7750e34ab10f5f70c9f806e654f6d066ad9a/ip.sh" \
         "5dd9e105cbf39bcbcf4143339ae9c2a6335a123690135097847e8b39b9c2a8ea" \
-        -- -E -n </dev/null
+        -- -E -n "$fam" </dev/null
 }
 
 run_sysbench_cpu() {
@@ -625,7 +711,7 @@ run_ping_map() {
         fi
         cnt=$(printf '%s\n' "$times" | grep -c .); cnt=$((cnt))
         # API отдаёт времена в секундах — переводим в миллисекунды
-        st=$(printf '%s\n' "$times" | awk '{ s+=$1; if(m==""||$1<m)m=$1; if($1>M)M=$1 } END { if(NR>0) printf "%.1f %.1f %.1f", m*1000, s/NR*1000, M*1000 }')
+        st=$(printf '%s\n' "$times" | LC_ALL=C awk '{ s+=$1; if(m==""||$1<m)m=$1; if($1>M)M=$1 } END { if(NR>0) printf "%.1f %.1f %.1f", m*1000, s/NR*1000, M*1000 }')
         read -r "p_min[$n]" "p_avg[$n]" "p_max[$n]" <<< "$st"
         p_ok[$n]=$cnt
         p_loss[$n]=$to
@@ -670,7 +756,7 @@ run_ping_map() {
     local gavg
     for g in "Россия" "Европа" "США" "Азия"; do
         [[ -z "${g_val[$g]:-}" ]] && continue
-        gavg=$(awk -v s="${g_val[$g]}" 'BEGIN{ n=split(s,a," "); t=0; for(i=1;i<=n;i++) t+=a[i]; printf "%.1f", t/n }')
+        gavg=$(LC_ALL=C awk -v s="${g_val[$g]}" 'BEGIN{ n=split(s,a," "); t=0; for(i=1;i<=n;i++) t+=a[i]; printf "%.1f", t/n }')
         printf "  Средняя (%s): %s ms\n" "$g" "$gavg"
     done
 
@@ -688,7 +774,7 @@ run_ping_map() {
             fi
             w=${p_avg[$n]}; wd="${p_avg[$n]} ms"
         fi
-        if awk -v a="$w" -v b="$wv" 'BEGIN{ exit !(a>b) }'; then wn="$n"; wv="$w"; wdetail="$wd"; fi
+        if LC_ALL=C awk -v a="$w" -v b="$wv" 'BEGIN{ exit !(a>b) }'; then wn="$n"; wv="$w"; wdetail="$wd"; fi
     done
     if (( answered == 0 )); then
         echo -e "  ${RED}[CH] ОШИБКА: ни один узел не вернул результат (проверьте доступность check-host.net).${NC}"
@@ -1049,7 +1135,7 @@ mt_run_selected() {
         echo -e "  Тесты идут автоматически; нажмите любую клавишу, чтобы выбрать вручную."
         echo ""
     fi
-    install_deps_for "${test_funcs[@]}"
+    install_deps_for "${test_funcs[@]}" 9>&-
 
     # Статусы для сводки (каталог MT_CAT_* — глобальный: в картинке показываем
     # и невыбранные тесты)
@@ -1060,7 +1146,7 @@ mt_run_selected() {
     # Каталог для логов и сводки: mktemp, а не имя по секундам — два запуска в одну
     # секунду делили бы каталог, а предсказуемое имя в /tmp от root — плохая идея.
     SUMMARY_TS=$(date +%Y%m%d-%H%M%S)
-    if ! SUMMARY_DIR=$(mktemp -d "${MT_SUMMARY_ROOT:-/tmp}/multitest-summary-${SUMMARY_TS}-XXXX" 2>/dev/null); then
+    if ! SUMMARY_DIR=$(mktemp -d "${MT_SUMMARY_ROOT:-/tmp}/multitest-summary-${SUMMARY_TS}-XXXXXX" 2>/dev/null); then
         echo -e "  ${RED}Не удалось создать каталог для сводки.${NC}"
         exec 9>&-
         return 1
@@ -1128,9 +1214,9 @@ mt_run_selected() {
         MULTITEST_SKIPPED=0
         trap multitest_skip_handler INT
         if [[ "$MT_HEADLESS" == 1 ]]; then
-            ( capture_test "${test_funcs[$i]}" "${test_log[$i]}" ) >/dev/null 2>&1
+            ( capture_test "${test_funcs[$i]}" "${test_log[$i]}" ) 9>&- >/dev/null 2>&1
         else
-            ( capture_test "${test_funcs[$i]}" "${test_log[$i]}" )
+            ( capture_test "${test_funcs[$i]}" "${test_log[$i]}" ) 9>&-
         fi
         trap - INT
         killed=""
@@ -1206,14 +1292,10 @@ enable_bbr_cake() {
     prev_note=$(grep -m1 '^# multitest: было ' "$BBR_CONF" 2>/dev/null) \
         || prev_note="# multitest: было cc=${current_cc:-?} qdisc=${current_qdisc:-?}"
 
-    # Записываем параметры в sysctl
-    cat > "$BBR_CONF" <<EOF
-${prev_note}
-net.core.default_qdisc=cake
-net.ipv4.tcp_congestion_control=bbr
-EOF
-
-    sysctl -p "$BBR_CONF"
+    # Сначала применяем в ядре: если sch_cake или tcp_bbr не поддерживаются,
+    # не оставляем сломанный файл в /etc/sysctl.d (иначе упадёт systemd-sysctl при загрузке).
+    sysctl -w net.core.default_qdisc=cake
+    sysctl -w net.ipv4.tcp_congestion_control=bbr
 
     # Проверяем результат
     local new_cc
@@ -1223,8 +1305,15 @@ EOF
 
     echo ""
     if [[ "$new_cc" == "bbr" && "$new_qdisc" == "cake" ]]; then
+        mkdir -p "${BBR_CONF%/*}" 2>/dev/null
+        cat > "$BBR_CONF" <<EOF
+${prev_note}
+net.core.default_qdisc=cake
+net.ipv4.tcp_congestion_control=bbr
+EOF
         echo -e "${GREEN}BBR + Cake успешно включены!${NC}"
     else
+        rm -f "$BBR_CONF" 2>/dev/null
         echo -e "${YELLOW}Congestion control: ${new_cc}, qdisc: ${new_qdisc}${NC}"
         echo -e "${YELLOW}Проверьте, что ядро поддерживает BBR и Cake.${NC}"
     fi
@@ -1451,7 +1540,7 @@ show_utilities_menu() {
         local cc qd bbr_on=0 v6_on=0 v6_txt
         cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
         qd=$(sysctl -n net.core.default_qdisc 2>/dev/null)
-        [[ "$cc" == "bbr" && "$qd" == "cake" ]] && bbr_on=1
+        [[ "$cc" == "bbr" || -f "$BBR_CONF" ]] && bbr_on=1
 
         if [[ ! -e /proc/sys/net/ipv6/conf/all/disable_ipv6 ]]; then
             v6_txt="выключен в ядре"
@@ -2035,10 +2124,14 @@ mt_agent_kill_current() {   # <cancel|timeout>
 # Сторож задания (в фоне): beat раз в 15 с — ответ «cancel» гасит тест; дедлайн теста
 # (ETA × 3) и всего прогона (60 мин) — тоже. Останавливается, когда прогон положит done.
 mt_agent_watchdog() {   # <дедлайн прогона, epoch>
-    local tmp now num tdl
+    local tmp now num tdl spid=""
     tmp=$(mktemp) || return 0
+    trap '[[ -n "$spid" ]] && kill "$spid" 2>/dev/null; rm -f "$tmp"; exit 0' TERM INT
     while [[ ! -e "$MT_JOB_DIR/done" ]]; do
-        sleep 15
+        sleep 15 &
+        spid=$!
+        wait "$spid" 2>/dev/null
+        spid=""
         [[ -e "$MT_JOB_DIR/done" ]] && break
         MT_API_MAXTIME=15 mt_api POST "/v1/agent/jobs/$MT_JOB_ID/event" "$tmp" --data-urlencode "type=beat" >/dev/null 2>&1
         if mt_resp "$tmp" && [[ "$MT_RESP_V" == cancel ]]; then
@@ -2103,7 +2196,7 @@ mt_agent_job() {
         echo "агент: задание $jid — BBR + Cake"
         mt_job_event start "n=1"
         deadline=$(( now + 600 ))
-        mt_agent_watchdog "$deadline" &
+        mt_agent_watchdog "$deadline" 9>&- &
         wpid=$!
         enable_bbr_cake > "$MT_JOB_DIR/bbr.log" 2>&1
         local cc qd
@@ -2137,7 +2230,7 @@ mt_agent_job() {
     mt_job_event start "n=${#test_funcs[@]}"
     printf -v now '%(%s)T' -1
     deadline=$(( now + 3600 ))
-    mt_agent_watchdog "$deadline" &
+    mt_agent_watchdog "$deadline" 9>&- &
     wpid=$!
     MT_SUMMARY_ROOT="$MT_JOB_DIR" MT_IMGDB=0 mt_run_selected
     rc=$?
@@ -2185,6 +2278,20 @@ mt_agent_main() {
             mt_agent_reexec
         }
         rm -f "$tmp"
+    elif mt_systemd && mt_agent_installed && [[ "$MT_SELF" -ef "$MT_AGENT_BIN" && -w "${MT_AGENT_UNIT%/*}" ]]; then
+        local _new_u _old_u
+        _new_u=$(mt_agent_unit)
+        _old_u=$(cat "$MT_AGENT_UNIT" 2>/dev/null)
+        if [[ "$_old_u" != "$_new_u" ]]; then
+            if printf '%s\n' "$_new_u" > "$MT_AGENT_UNIT.new.$$" && mv -f "$MT_AGENT_UNIT.new.$$" "$MT_AGENT_UNIT"; then
+                systemctl daemon-reload >/dev/null 2>&1
+                MT_UNIT_CHANGED=1
+                echo "агент: обновлён unit службы — перезапускаюсь"
+                mt_agent_reexec
+            else
+                rm -f "$MT_AGENT_UNIT.new.$$"
+            fi
+        fi
     fi
     ( umask 077; mkdir -p "$MT_AGENT_DIR/runs" "$MT_AGENT_DIR/work" && chmod 700 "$MT_AGENT_DIR" "$MT_AGENT_DIR/runs" "$MT_AGENT_DIR/work" ) 2>/dev/null
     cd "$MT_AGENT_DIR/work" 2>/dev/null || { echo "агент: не удалось открыть $MT_AGENT_DIR/work"; return 1; }
@@ -2194,7 +2301,7 @@ mt_agent_main() {
     [[ "$MT_RESP_V" == revoked ]] && { echo "агент: сервер отвязан в боте — удаляю ключ и службу"; rm -f "$tmp"; mt_agent_selfremove; return 78; }
     # Слежение за репозиторием: только если явно включено (MT_AUTO_UPDATE=1) и задан открытый
     # ключ проверки подписи MT_UPDATE_KEYS. Без подписи код из сети агент не исполняет.
-    local repo_next=$(( SECONDS + (MT_REPO_CHECK_EVERY < 120 ? MT_REPO_CHECK_EVERY : 120) )) urc=0 t0=0
+    local repo_next=$(( SECONDS + (MT_REPO_CHECK_EVERY < 120 ? MT_REPO_CHECK_EVERY : 120) )) upgrade_next=0 urc=0 t0=0
     while :; do
         if [[ -n "${MT_AGENT_POLLS:-}" ]]; then        # для тестов: ограничить число опросов
             (( polls++ >= MT_AGENT_POLLS )) && break
@@ -2209,20 +2316,28 @@ mt_agent_main() {
         code=$(MT_API_MAXTIME=60 mt_api GET /v1/agent/poll "$tmp" --data-urlencode "wait=25")
         mt_resp "$tmp"
         case "$code:$MT_RESP_V" in
-            200:job)     backoff=5; mt_agent_job "$MT_RESP" ;;
+            200:job)     backoff=5; mt_agent_job "$MT_RESP"
+                         if [[ -z "$MT_SRV_TOKEN" || ! -f "$MT_CONF" ]]; then
+                             echo "агент: сервер отвязан в боте — удаляю ключ и службу"
+                             rm -f "$tmp"; mt_agent_selfremove; return 78
+                         fi ;;
             200:idle)    backoff=5
                          (( SECONDS - t0 < 2 )) && sleep 2 ;;
             200:revoked) echo "агент: сервер отвязан в боте — удаляю ключ и службу"
                          rm -f "$tmp"; mt_agent_selfremove; return 78 ;;
-            200:upgrade) if [[ -z "$MT_UPDATE_KEYS" ]]; then
-                             echo "агент: бот сообщил об обновлении — обновите вручную (multitest --install)"
-                             sleep 300
-                         else
-                             echo "агент: бот просит обновить multitest"
-                             mt_agent_selfupdate; urc=$?
-                             (( urc == 1 )) && { echo "агент: репозиторий уже свежий — продолжаю"; sleep 300; }
-                             (( urc == 2 )) && { echo "агент: обновление не удалось — повтор через час"; sleep 3600; }
-                         fi ;;
+            200:upgrade) backoff=5
+                         if (( SECONDS >= upgrade_next )); then
+                             if [[ -z "$MT_UPDATE_KEYS" ]]; then
+                                 echo "агент: бот сообщил об обновлении — обновите вручную (multitest --install)"
+                                 upgrade_next=$(( SECONDS + 300 ))
+                             else
+                                 echo "агент: бот просит обновить multitest"
+                                 mt_agent_selfupdate; urc=$?
+                                 (( urc == 1 )) && { echo "агент: репозиторий уже свежий — продолжаю"; upgrade_next=$(( SECONDS + 300 )); }
+                                 (( urc == 2 )) && { echo "агент: обновление не удалось — повтор через час"; upgrade_next=$(( SECONDS + 3600 )); }
+                             fi
+                         fi
+                         (( SECONDS - t0 < 2 )) && sleep 2 ;;
             *)           echo "агент: бот недоступен (HTTP $(mt_clean "${code:0:3}")) — повтор через ${backoff} c"
                          sleep $(( backoff + RANDOM % 5 ))
                          backoff=$(( backoff * 2 )); (( backoff > 21600 )) && backoff=21600 ;;
@@ -2254,7 +2369,7 @@ mt_candidate() {
         "$MT_CURL" -fsSL --proto =https --proto-redir =https --connect-timeout 10 --max-time 60 \
             "$REPO_URL" -o "$tmp" 2>/dev/null && { printf '%s' "$tmp"; return 0; }
     elif command -v wget >/dev/null 2>&1; then
-        wget --https-only --timeout=30 -qO "$tmp" "$REPO_URL" 2>/dev/null && { printf '%s' "$tmp"; return 0; }
+        mt_wget_https "$REPO_URL" "$tmp" && { printf '%s' "$tmp"; return 0; }
     fi
     rm -f "$tmp"
     return 1
@@ -2268,7 +2383,7 @@ mt_repo_download_url() {
         "$MT_CURL" -fsSL --proto =https --proto-redir =https --connect-timeout 10 --max-time 60 \
             "$url" -o "$tmp" 2>/dev/null && [[ -s "$tmp" ]] && { printf '%s' "$tmp"; return 0; }
     elif command -v wget >/dev/null 2>&1; then
-        wget --https-only --timeout=30 -qO "$tmp" "$url" 2>/dev/null && [[ -s "$tmp" ]] && { printf '%s' "$tmp"; return 0; }
+        mt_wget_https "$url" "$tmp" && [[ -s "$tmp" ]] && { printf '%s' "$tmp"; return 0; }
     fi
     rm -f "$tmp"
     return 1
@@ -2319,6 +2434,11 @@ mt_agent_selfupdate() {
             rm -f "$upd"; return 1
         fi
     fi
+    if ! command -v openssl >/dev/null 2>&1; then
+        rm -f "$upd"
+        echo "агент: нет openssl — проверка подписи обновления невозможна (установите пакет openssl)"
+        return 2
+    fi
     if ! sig=$(mt_repo_download_url "${REPO_URL}.sig"); then
         rm -f "$upd"
         echo "агент: не найдена подпись обновления (${REPO_URL}.sig) — отклонено"
@@ -2331,9 +2451,10 @@ mt_agent_selfupdate() {
     fi
     rm -f "$sig"
     if mt_agent_ok "$upd" && mt_agent_refresh "$upd"; then
+        [[ -f "$MT_CLI_BIN" && -w "${MT_CLI_BIN%/*}" ]] && mt_put "$upd" "$MT_CLI_BIN"
         rm -f "$upd"
         echo "агент: скрипт обновлён из репозитория — перезапускаюсь"
-        mt_agent_reexec   # в проде не возвращается (exec)
+        mt_agent_reexec   # в проде не возвращается (exec / systemctl restart)
         return 0          # в тестах reexec подменён — считаем успехом
     fi
     rm -f "$upd"
@@ -2349,7 +2470,24 @@ mt_put() {
     return 1
 }
 
+mt_is_container() {
+    case "${MT_CONTAINER:-auto}" in
+        1|yes|true) return 0 ;;
+        0|no|false) return 1 ;;
+    esac
+    command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt -c >/dev/null 2>&1
+}
+
 mt_agent_unit() {
+    local isolate=""
+    if ! mt_is_container; then
+        isolate="ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+"
+    fi
     cat <<EOF
 [Unit]
 Description=Multitest agent — тесты по заданиям из Telegram-бота
@@ -2370,15 +2508,10 @@ WorkingDirectory=$MT_AGENT_DIR/work
 # SHELL обязателен: иначе script -c идёт через /bin/sh (dash), и тесты теряют функции
 Environment=SHELL=/bin/bash HOME=$MT_AGENT_DIR/work TERM=xterm-256color
 StandardInput=null
-# Изоляция без искажения бенчмарков и без блокировки apt/sysctl (BBR)
-ProtectHome=yes
-PrivateTmp=yes
-ProtectKernelLogs=yes
-ProtectControlGroups=yes
-RestrictRealtime=yes
-RestrictNamespaces=yes
-TasksMax=256
-MemoryMax=1G
+# Изоляция без искажения бенчмарков и без блокировки apt/sysctl (BBR); в контейнерах
+# (LXC/OpenVZ) mount-namespace директивы пропускаем, чтобы избежать 226/NAMESPACE.
+${isolate}RestrictRealtime=yes
+TasksMax=1024
 # В журнал — только короткие строки агента: вывод тестов идёт в файлы прогона (в нём полные
 # IP). Потолок на случай поломки — 1000 строк за 30 с, лишнее journald отбросит.
 StandardOutput=journal
@@ -2391,13 +2524,19 @@ WantedBy=multi-user.target
 EOF
 }
 
+MT_UNIT_CHANGED=0
 # Служба — на проверенный (mt_agent_ok) скрипт <файл>: копия службы, свежий unit, daemon-reload
 mt_agent_refresh() {
+    local old_unit="" new_unit=""
+    MT_UNIT_CHANGED=0
     mt_put "$1" "$MT_AGENT_BIN" || return 1
     ( umask 077; mkdir -p "$MT_AGENT_DIR/work" "$MT_AGENT_DIR/runs" && chmod 700 "$MT_AGENT_DIR" "$MT_AGENT_DIR/work" "$MT_AGENT_DIR/runs" ) 2>/dev/null
-    if ! { mt_agent_unit > "$MT_AGENT_UNIT.new.$$" && mv -f "$MT_AGENT_UNIT.new.$$" "$MT_AGENT_UNIT"; }; then
+    [[ -f "$MT_AGENT_UNIT" ]] && old_unit=$(cat "$MT_AGENT_UNIT" 2>/dev/null)
+    new_unit=$(mt_agent_unit)
+    if ! { printf '%s\n' "$new_unit" > "$MT_AGENT_UNIT.new.$$" && mv -f "$MT_AGENT_UNIT.new.$$" "$MT_AGENT_UNIT"; }; then
         rm -f "$MT_AGENT_UNIT.new.$$"; return 1
     fi
+    [[ "$old_unit" != "$new_unit" ]] && MT_UNIT_CHANGED=1
     systemctl daemon-reload >/dev/null 2>&1
     return 0
 }
@@ -2411,7 +2550,12 @@ mt_agent_restart_idle() {
     return 0
 }
 
-mt_agent_reexec() { exec "$MT_AGENT_BIN" --agent; }
+mt_agent_reexec() {
+    if [[ "${MT_UNIT_CHANGED:-0}" == 1 ]] && mt_systemd && mt_agent_installed; then
+        systemctl restart --no-block multitest-agent >/dev/null 2>&1 && exit 0
+    fi
+    exec "$MT_AGENT_BIN" --agent
+}
 
 # Включить запуск из Telegram: этот скрипт (проверенный на --agent-selftest) — в команду
 # multitest и в копию службы, unit, enable --now. Без systemd пока не умеем — доставка сводок
@@ -2449,16 +2593,55 @@ mt_agent_install() {
     return 1
 }
 
+# Извлечь SCRIPT_VERSION="X.Y[.Z]" из файла скрипта -> stdout.
+mt_script_ver() {
+    local line LC_ALL=C
+    [[ -f "$1" && -r "$1" ]] || return 1
+    line=$(grep -m1 -E '^SCRIPT_VERSION="[0-9]+(\.[0-9]+)*"' "$1" 2>/dev/null) || return 1
+    line="${line#SCRIPT_VERSION=\"}"
+    printf '%s' "${line%%\"*}"
+}
+
+# 0, если версия $1 строго меньше версии $2 (числовое сравнение major.minor[.patch]).
+mt_ver_lt() {
+    local a="$1" b="$2" i pa pb
+    local -a va=() vb=()
+    IFS=. read -ra va <<< "$a"
+    IFS=. read -ra vb <<< "$b"
+    local n=${#va[@]}
+    (( ${#vb[@]} > n )) && n=${#vb[@]}
+    for (( i = 0; i < n; i++ )); do
+        pa=$(( 10#${va[i]:-0} ))
+        pb=$(( 10#${vb[i]:-0} ))
+        (( pa < pb )) && return 0
+        (( pa > pb )) && return 1
+    done
+    return 1
+}
+
 # Обычное обновление (новая версия в /usr/local/bin) догоняет службу при запуске меню: копия
 # службы становится этой же версией. Только из /usr/local/bin/multitest и только при службе.
+# Понижение версии (откат самообновлённого агента старым CLI) запрещено.
 mt_agent_sync() {
-    local tmp h_self h_bin
+    local tmp h_self h_bin v_self v_bin unit_same=0
     mt_agent_installed && [[ "$MT_SELF" -ef "$MT_CLI_BIN" && -w "${MT_AGENT_UNIT%/*}" ]] || return 0
     h_self=$(mt_sha256 "$MT_SELF") || h_self=""
     h_bin=$(mt_sha256 "$MT_AGENT_BIN") || h_bin=""
-    if [[ -f "$MT_AGENT_BIN" && -n "$h_self" && "$h_self" == "$h_bin" \
-        && "$(mt_agent_unit)" == "$(cat "$MT_AGENT_UNIT" 2>/dev/null)" ]]; then
+    [[ "$(mt_agent_unit)" == "$(cat "$MT_AGENT_UNIT" 2>/dev/null)" ]] && unit_same=1
+    if [[ -f "$MT_AGENT_BIN" && -n "$h_self" && "$h_self" == "$h_bin" && $unit_same -eq 1 ]]; then
         return 0
+    fi
+    if [[ -f "$MT_AGENT_BIN" ]]; then
+        v_self=$(mt_script_ver "$MT_SELF") || v_self=""
+        v_bin=$(mt_script_ver "$MT_AGENT_BIN") || v_bin=""
+        if [[ -n "$v_self" && -n "$v_bin" ]]; then
+            if mt_ver_lt "$v_self" "$v_bin"; then
+                return 0
+            fi
+            if [[ "$v_self" == "$v_bin" && "$MT_AGENT_BIN" -nt "$MT_SELF" && $unit_same -eq 1 ]]; then
+                return 0
+            fi
+        fi
     fi
     tmp=$(mt_candidate) || return 0
     mt_agent_ok "$tmp" && mt_agent_refresh "$tmp" && mt_agent_restart_idle
@@ -2468,10 +2651,34 @@ mt_agent_sync() {
 
 # --install: этот скрипт — в команду multitest. Ставим только сборку с агентом и разбором
 # параметров: старая без них уронила бы службу в меню. Служба есть — обновляем и её копию.
+# Если уже запущены из $MT_CLI_BIN (multitest --install) — тянем свежий скрипт из REPO_URL
+# и проверяем подпись (.sig), когда задан MT_UPDATE_KEYS.
 mt_install() {
-    local tmp
+    local tmp sig
     echo -e "${CYAN}Установка multitest...${NC}"
-    tmp=$(mt_candidate) || { echo -e "${RED}Не удалось скачать multitest (нужен curl или wget).${NC}" >&2; return 1; }
+    if [[ "$MT_SELF" -ef "$MT_CLI_BIN" ]]; then
+        tmp=$(mt_repo_download) || { echo -e "${RED}Не удалось скачать multitest (нужен curl или wget).${NC}" >&2; return 1; }
+        if [[ -n "$MT_UPDATE_KEYS" ]]; then
+            if ! command -v openssl >/dev/null 2>&1; then
+                rm -f "$tmp"
+                echo -e "${RED}Нет openssl — проверка подписи обновления невозможна (установите пакет openssl).${NC}" >&2
+                return 1
+            fi
+            if ! sig=$(mt_repo_download_url "${REPO_URL}.sig"); then
+                rm -f "$tmp"
+                echo -e "${RED}Не найдена подпись обновления (${REPO_URL}.sig) — установка отменена.${NC}" >&2
+                return 1
+            fi
+            if ! mt_verify_update_sig "$tmp" "$sig"; then
+                rm -f "$tmp" "$sig"
+                echo -e "${RED}Подпись обновления не прошла проверку — установка отменена.${NC}" >&2
+                return 1
+            fi
+            rm -f "$sig"
+        fi
+    else
+        tmp=$(mt_candidate) || { echo -e "${RED}Не удалось скачать multitest (нужен curl или wget).${NC}" >&2; return 1; }
+    fi
     if ! mt_agent_ok "$tmp"; then
         rm -f "$tmp"
         echo -e "${RED}Эта версия multitest устарела (нет агента и разбора параметров) — не ставлю.${NC}" >&2
@@ -2532,10 +2739,12 @@ detect_script_flavor() {
 }
 
 strip_ansi() {
-    # 1) убираем ANSI; 2) хвостовой \r (из \r\n); 3) \r-перезаписи: оставляем только
-    # текст после последнего \r в строке — как показывает терминал (иначе прогресс-
-    # строки вида "Performing iperf3..." слипались с результатом "Clouvider | London ...").
-    sed -r 's/\x1B\[[0-9;]*[a-zA-Z]//g; s/\x1B\][^\x07]*\x07//g; s/\r$//; s/.*\r//'
+    # 1) убираем ANSI (CSI включая DEC private «?», OSC, G0 charset «\e(B»);
+    # 2) хвостовой \r (из \r\n); 3) \r-перезаписи: оставляем только текст после
+    # последнего \r в строке — как показывает терминал (иначе прогресс-строки
+    # слипались с результатом). Буквальные ESC/BEL/CR через $'...' — для BusyBox sed (Alpine).
+    local esc=$'\x1b' bel=$'\x07' cr=$'\r'
+    sed -E "s/${esc}\[[0-9:;<=>?]*[a-zA-Z]//g; s/${esc}\][^${bel}]*${bel}//g; s/${esc}\([0-9A-Za-z]//g; s/${cr}\$//; s/.*${cr}//"
 }
 
 # Запуск теста с захватом вывода в лог (для парсинга метрик).
@@ -2551,17 +2760,17 @@ capture_test() {
     # ТСПУ спрашивает наш API прямо из подоболочки — без этих функций и адресов он
     # там не живёт. Ключ сервера не экспортируем: в окружении сторонних тестов ему не место.
     export MT_BOT_API MT_API MT_CURL MT_UA MT_SUM_CTRL
-    export -f print_separator check_and_install install_package detect_pkg_manager mt_api spin_run
-    export -f mt_clean mt_resp_body mt_sha256 mt_run_remote_script mt_match
+    export -f print_separator check_and_install install_package detect_pkg_manager mt_pkg_for mt_api spin_run
+    export -f mt_clean mt_resp_body mt_sha256 mt_wget_https mt_run_remote_script mt_ipquality_family mt_match
     export -f "${MT_CAT_FUNCS[@]}"
 
     if [[ "$SCRIPT_CAPTURE" == "util" && -n "${MT_JOB_DIR:-}" && -n "${MT_TEST_NUM:-}" ]]; then
         # Задание из Telegram: script запускает тест лидером новой сессии — его pid и
         # есть группа процессов. По нему сторож гасит тест вместе с fio/iperf3/geekbench,
         # а не один script (дети иначе остались бы сиротами и исказили бы следующий прогон).
-        COLUMNS=200 script -q -c "echo \$\$ > '$MT_JOB_DIR/pid.$MT_TEST_NUM'; stty cols 200 2>/dev/null; bash -c '$fn'" "$logfile"
+        SHELL="${BASH:-/bin/bash}" COLUMNS=200 script -q -c "echo \$\$ > '$MT_JOB_DIR/pid.$MT_TEST_NUM'; stty cols 200 2>/dev/null; bash -c '$fn'" "$logfile"
     elif [[ "$SCRIPT_CAPTURE" == "util" ]]; then
-        COLUMNS=200 script -q -c "stty cols 200 2>/dev/null; bash -c '$fn'" "$logfile"
+        SHELL="${BASH:-/bin/bash}" COLUMNS=200 script -q -c "stty cols 200 2>/dev/null; bash -c '$fn'" "$logfile"
     else
         COLUMNS=200 bash -c "$fn" 2>&1 | tee "$logfile"
     fi
@@ -2586,12 +2795,21 @@ capture_test() {
 # Кому нужна вечная ссылка, ставит MT_IMGDB_TTL=0 и мирится с флагами.
 MT_IMGDB_TTL="${MT_IMGDB_TTL:-259200}"
 
+# Сначала -4 (на случай сломанного IPv6 на VPS), при отказе сети/DNS IPv4 (6/7) —
+# пробуем -6 (для IPv6-only VPS).
+mt_up_curl() {
+    local rc
+    curl -fsS -4 "$@" 2>/dev/null && return 0
+    rc=$?
+    [[ $rc -eq 6 || $rc -eq 7 ]] && curl -fsS -6 --connect-timeout 10 "$@" 2>/dev/null
+}
+
 up_imgdb() {
     local r url exp
     # SVG хостинг не принимает (415) — не тратим на него запрос.
     [[ "$1" == *.svg ]] && return 1
-    r=$(curl -fsS -4 -A "$MT_UA" --max-time 60 -F "file=@$1" \
-        "https://imgdb.io/api/v1/upload?ttl=${MT_IMGDB_TTL}" 2>/dev/null) || return 1
+    r=$(mt_up_curl -A "$MT_UA" --max-time 60 -F "file=@$1" \
+        "https://imgdb.io/api/v1/upload?ttl=${MT_IMGDB_TTL}") || return 1
     url=$(printf '%s' "$r" | grep -oE '"url"[[:space:]]*:[[:space:]]*"[^"]+"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
     [[ -n "$url" ]] || return 1
     # expires — epoch или null; по нему потом показываем реальный срок жизни,
@@ -2617,8 +2835,8 @@ up_imgdb_album() {
         [[ -s "$f" && "$f" != *.svg ]] || return 1
         args+=( -F "file=@$f" )
     done
-    r=$(curl -fsS -4 -A "$MT_UA" --max-time 180 "${args[@]}" \
-        "https://imgdb.io/api/v1/album?ttl=${MT_IMGDB_TTL}" 2>/dev/null) || return 1
+    r=$(mt_up_curl -A "$MT_UA" --max-time 180 "${args[@]}" \
+        "https://imgdb.io/api/v1/album?ttl=${MT_IMGDB_TTL}") || return 1
     # первый "url" в ответе — сам альбом; members отдаются в items как голые id
     url=$(printf '%s' "$r" | grep -oE '"url"[[:space:]]*:[[:space:]]*"[^"]+"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
     [[ "$url" == https://* ]] || return 1
@@ -2628,37 +2846,37 @@ up_imgdb_album() {
 }
 
 # x0.at — запасной: анонимно, работает с VPS, ссылка живёт ~100 дней.
-up_x0()      { curl -fsS -4 -A "$MT_UA" --max-time 60 -F "file=@$1" https://x0.at 2>/dev/null; }
+up_x0()      { mt_up_curl -A "$MT_UA" --max-time 60 -F "file=@$1" https://x0.at; }
 # catbox: постоянные ссылки, но анонимную загрузку файлов с хостинг/VPS-IP отдаёт
 # 412 "Invalid uploader" (работает только с домашних IP / с аккаунтом).
-up_catbox()  { curl -fsS -4 -A "$MT_UA" --max-time 60 -F "reqtype=fileupload" -F "fileToUpload=@$1" https://catbox.moe/user/api.php 2>/dev/null; }
+up_catbox()  { mt_up_curl -A "$MT_UA" --max-time 60 -F "reqtype=fileupload" -F "fileToUpload=@$1" https://catbox.moe/user/api.php; }
 # litterbox — временный хостинг семейства catbox (до 72 ч), работает с VPS.
-up_litterbox() { curl -fsS -4 -A "$MT_UA" --max-time 60 -F "reqtype=fileupload" -F "time=72h" -F "fileToUpload=@$1" https://litterbox.catbox.moe/resources/internals/api.php 2>/dev/null; }
-up_uguu()    { curl -fsS -4 -A "$MT_UA" --max-time 45 -F "files[]=@$1" "https://uguu.se/upload?output=text" 2>/dev/null | grep -oE 'https://[^[:space:]"]+' | head -1; }
+up_litterbox() { mt_up_curl -A "$MT_UA" --max-time 60 -F "reqtype=fileupload" -F "time=72h" -F "fileToUpload=@$1" https://litterbox.catbox.moe/resources/internals/api.php; }
+up_uguu()    { mt_up_curl -A "$MT_UA" --max-time 45 -F "files[]=@$1" "https://uguu.se/upload?output=text" | grep -oE 'https://[^[:space:]"]+' | head -1; }
 
 up_tmpfiles() {
     local r u
-    r=$(curl -fsS -4 -A "$MT_UA" --max-time 45 -F "file=@$1" https://tmpfiles.org/api/v1/upload 2>/dev/null) || return 1
+    r=$(mt_up_curl -A "$MT_UA" --max-time 45 -F "file=@$1" https://tmpfiles.org/api/v1/upload) || return 1
     u=$(printf '%s' "$r" | grep -oE 'https?://tmpfiles\.org/[0-9]+/[^"]+' | head -1)
-    [[ -n "$u" ]] && printf '%s' "$u" | sed 's#tmpfiles\.org/#tmpfiles.org/dl/#'
+    [[ -n "$u" ]] && printf '%s' "$u" | sed 's#^http://#https://#; s#tmpfiles\.org/#tmpfiles.org/dl/#'
 }
 
 up_pixeldrain() {
     local r id
-    r=$(curl -fsS -4 -A "$MT_UA" --max-time 60 -T "$1" "https://pixeldrain.com/api/file/$(basename "$1")" 2>/dev/null) || return 1
+    r=$(mt_up_curl -A "$MT_UA" --max-time 60 -T "$1" "https://pixeldrain.com/api/file/$(basename "$1")") || return 1
     id=$(printf '%s' "$r" | grep -oE '"id":"[^"]+"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
     [[ -n "$id" ]] && printf 'https://pixeldrain.com/u/%s' "$id"
 }
 
 up_telegraph() {
     local r src
-    r=$(curl -fsS -4 -A "$MT_UA" --max-time 45 -F "file=@$1;type=image/png" https://telegra.ph/upload 2>/dev/null) || return 1
+    r=$(mt_up_curl -A "$MT_UA" --max-time 45 -F "file=@$1;type=image/png" https://telegra.ph/upload) || return 1
     src=$(printf '%s' "$r" | grep -oE '"src":"[^"]+"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
     [[ -n "$src" ]] && printf 'https://telegra.ph%s' "$src"
 }
 
 up_fileio() {
-    curl -fsS -4 -A "$MT_UA" --max-time 45 -F "file=@$1" https://file.io 2>/dev/null \
+    mt_up_curl -A "$MT_UA" --max-time 45 -F "file=@$1" https://file.io \
         | grep -oE 'https://file\.io/[A-Za-z0-9]+' | head -1
 }
 
@@ -2716,11 +2934,12 @@ ensure_rsvg() {
 # в fontconfig ломает подбор молча — в картинке просто поедут метрики.
 mt_fetch_ttf() {
     local url="$1" dst="$2" want="${3:-}" got
+    [[ "$url" == https://* ]] || return 1
     if command -v curl &>/dev/null; then
         curl -fsSL --proto =https --proto-redir =https --connect-timeout 10 --max-time 30 \
             "$url" -o "$dst" 2>/dev/null
     elif command -v wget &>/dev/null; then
-        wget --https-only --timeout=30 -qO "$dst" "$url" 2>/dev/null
+        mt_wget_https "$url" "$dst"
     else
         return 1
     fi
@@ -2825,21 +3044,22 @@ mt_local_facts() {
     [[ -z "$SYS_CPU" ]] && SYS_CPU=$(lscpu 2>/dev/null | grep -m1 'Model name' | cut -d: -f2- | sed 's/^ *//')
     [[ -z "$SYS_CPU" ]] && SYS_CPU="unknown"
     SYS_CORES=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo "?")
-    SYS_RAM=$(awk '/MemTotal/ {printf "%.1f GiB", $2/1048576}' /proc/meminfo 2>/dev/null)
+    SYS_RAM=$(LC_ALL=C awk '/MemTotal/ {printf "%.1f GiB", $2/1048576}' /proc/meminfo 2>/dev/null)
     [[ -z "$SYS_RAM" ]] && SYS_RAM=$(free -h 2>/dev/null | awk '/Mem:/ {print $2}')
     [[ -z "$SYS_RAM" ]] && SYS_RAM="—"
-    # размер именно корневого ФС (df --total раздувал цифру за счёт tmpfs/overlay/devtmpfs)
-    SYS_DISK=$(df -h / 2>/dev/null | awk 'NR==2 {print $2" · "$5}')
+    # размер именно корневого ФС (df --total раздувал цифру за счёт tmpfs/overlay/devtmpfs;
+    # -P запрещает перенос длинного имени /dev/mapper/... на следующую строку)
+    SYS_DISK=$(df -Ph / 2>/dev/null | awk 'NR==2 {print $2" · "$5}')
     [[ -z "$SYS_DISK" ]] && SYS_DISK="—"
-    SYS_VIRT=$(systemd-detect-virt 2>/dev/null || echo "unknown")
+    SYS_VIRT=$(systemd-detect-virt 2>/dev/null)
     [[ -z "$SYS_VIRT" ]] && SYS_VIRT="unknown"
     SYS_CC=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "?")
     SYS_QDISC=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "?")
     SYS_UPTIME=$(uptime -p 2>/dev/null | sed 's/^up //')
-    [[ -z "$SYS_UPTIME" ]] && SYS_UPTIME=$(awk '{d=int($1/86400);h=int(($1%86400)/3600);printf "%dd %dh", d, h}' /proc/uptime 2>/dev/null)
+    [[ -z "$SYS_UPTIME" ]] && SYS_UPTIME=$(LC_ALL=C awk '{d=int($1/86400);h=int(($1%86400)/3600);printf "%dd %dh", d, h}' /proc/uptime 2>/dev/null)
     [[ -z "$SYS_UPTIME" ]] && SYS_UPTIME="—"
     # секундами — для сводки: там аптайм пишется по-русски (см. mt_uptime_ru)
-    SYS_UP_S=$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null)
+    SYS_UP_S=$(LC_ALL=C awk '{printf "%d", $1}' /proc/uptime 2>/dev/null)
     SYS_LOAD=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)
     [[ -z "$SYS_LOAD" ]] && SYS_LOAD="—"
 }
@@ -2848,12 +3068,12 @@ mt_local_facts() {
 mt_net_facts() {
     # Адреса тянем порознь: без -4/-6 curl на dual-stack идёт по IPv6, и в сводке
     # оставался только он — IPv4 сервера в отчёте не было вовсе.
-    SYS_IP4=$(curl -s4 --max-time 6 https://ifconfig.me 2>/dev/null)
-    [[ "$SYS_IP4" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || SYS_IP4=$(curl -s4 --max-time 6 https://api.ipify.org 2>/dev/null)
-    [[ "$SYS_IP4" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || SYS_IP4=""
-    SYS_IP6=$(curl -s6 --max-time 6 https://ifconfig.me 2>/dev/null)
-    [[ "$SYS_IP6" == *:* ]] || SYS_IP6=$(curl -s6 --max-time 6 https://api6.ipify.org 2>/dev/null)
-    [[ "$SYS_IP6" == *:* ]] || SYS_IP6=""
+    SYS_IP4=$(curl -fs4 --max-time 6 https://ifconfig.me 2>/dev/null)
+    mt_match '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' "$SYS_IP4" || SYS_IP4=$(curl -fs4 --max-time 6 https://api.ipify.org 2>/dev/null)
+    mt_match '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' "$SYS_IP4" || SYS_IP4=""
+    SYS_IP6=$(curl -fs6 --max-time 6 https://ifconfig.me 2>/dev/null)
+    { mt_match '^[0-9A-Fa-f:]{2,39}$' "$SYS_IP6" && [[ "$SYS_IP6" == *:* ]]; } || SYS_IP6=$(curl -fs6 --max-time 6 https://api6.ipify.org 2>/dev/null)
+    { mt_match '^[0-9A-Fa-f:]{2,39}$' "$SYS_IP6" && [[ "$SYS_IP6" == *:* ]]; } || SYS_IP6=""
     # Гео считаем по IPv4, если он есть: у туннельных брокеров и SLAAC-префиксов
     # IPv6 нередко «прописан» в другой стране — это отдельный факт, а не гео сервера.
     local geo
@@ -3099,7 +3319,7 @@ parse_ipregion() {
     # $1 ~ /^[A-Za-z0-9]/ — имя сервиса всегда начинается с буквы или цифры;
     # отсекает шапку самого multitest (">>> IP Region") и прочую отбивку,
     # которая иначе приезжала в таблицу отдельной строкой с N/A.
-    rows=$(printf '%s\n' "$txt" | sed -E 's/\t/  /g; s/  +/\t/g' \
+    rows=$(printf '%s\n' "$txt" | sed -E $'s/\t/  /g; s/  +/\t/g' \
         | awk -F'\t' 'NF>=2 && $2!="" && $1!="Service" && $1 ~ /^[A-Za-z0-9]/ && length($1)<=30 && $1 !~ /[:\/\\]/ && tolower($1) !~ /checking|made with/' || true)
 
     # Третья колонка появляется, только если у сервера есть IPv6. Пустая или
@@ -3115,8 +3335,8 @@ parse_ipregion() {
     [[ -n "$asn" ]] && asn=$(vcut "$asn" 32)
     # Считаем порознь: на карточке это и так два разных блока, а одно число на оба
     # («Сервисов 42») не отвечало ни на один вопрос, который к нему можно задать.
-    nsvc=$(printf '%s\n' "$rows" | awk -F'\t' '$1 !~ /\./ {n++} END{print n+0}')
-    ngeo=$(printf '%s\n' "$rows" | awk -F'\t' '$1 ~ /\./ {n++} END{print n+0}')
+    nsvc=$(printf '%s\n' "$rows" | awk -F'\t' '$1 != "" && $1 !~ /\./ {n++} END{print n+0}')
+    ngeo=$(printf '%s\n' "$rows" | awk -F'\t' '$1 != "" && $1 ~ /\./ {n++} END{print n+0}')
     match4=$(printf '%s\n' "$rows" | awk -F'\t' -v cc="$cons4" '$2~/^[A-Z]{2}$/{t++; if($2==cc)h++} END{if(t)printf "%d/%d",h+0,t}')
     match6=$(printf '%s\n' "$rows" | awk -F'\t' -v cc="$cons6" '$3~/^[A-Z]{2}$/{t++; if($3==cc)h++} END{if(t)printf "%d/%d",h+0,t}')
     # Сколько сервисов видят разные страны по v4 и по v6 — ради этого числа
@@ -3311,7 +3531,7 @@ parse_benchsh() {
     [[ -n "$org" ]] && mt_metric "Сеть" "$org" ""
     # Узлы speedtest: колонки Upload / Download / Latency — приём и отдача числами,
     # пинг в мс
-    local nodes; nodes=$(printf '%s\n' "$txt" | grep -E ' Mbps' | grep -E ' ms' | sed -E 's/  +/\t/g' || true)
+    local nodes; nodes=$(printf '%s\n' "$txt" | grep -E ' Mbps' | grep -E ' ms' | sed -E $'s/  +/\t/g' || true)
     printf '%s\n' "$nodes" | while IFS=$'\t' read -r node up down lat _; do
         local nm d u p
         nm=$(printf '%s' "$node" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
@@ -3344,8 +3564,8 @@ emit_media_services() {
         if(inw) ce[n]=length($0); nsvc=n;
         for(i=1;i<=nsvc;i++) nm[i]=trim(substr($0,cs[i],ce[i]-cs[i]+1));
       }
-      /^[[:space:]]*Status:/ { for(i=1;i<=nsvc;i++){ e=(i<nsvc?cs[i+1]-1:length($0)); st[i]=(cs[i]<=length($0))?trim(substr($0,cs[i],e-cs[i]+1)):"" } }
-      /^[[:space:]]*Region:/ { for(i=1;i<=nsvc;i++){ e=(i<nsvc?cs[i+1]-1:length($0)); rg[i]=(cs[i]<=length($0))?trim(substr($0,cs[i],e-cs[i]+1)):"" } }
+      /^[[:space:]]*Status:/ && nsvc>0 && !st_seen { st_seen=1; for(i=1;i<=nsvc;i++){ e=(i<nsvc?cs[i+1]-1:length($0)); st[i]=(cs[i]<=length($0))?trim(substr($0,cs[i],e-cs[i]+1)):"" } }
+      /^[[:space:]]*Region:/ && nsvc>0 && !rg_seen { rg_seen=1; for(i=1;i<=nsvc;i++){ e=(i<nsvc?cs[i+1]-1:length($0)); rg[i]=(cs[i]<=length($0))?trim(substr($0,cs[i],e-cs[i]+1)):"" } }
       END { for(i=1;i<=nsvc;i++) if(nm[i]!="") printf "%s\x1f%s\x1f%s\n", nm[i], st[i], rg[i] }
     ' | while IFS=$'\x1f' read -r nm stt reg; do
         [[ -z "$nm" ]] && continue
@@ -3407,8 +3627,11 @@ parse_ipquality() {
     [[ -n "$port25" ]] && mt_metric "Port 25" "$([[ "$port25" =~ ^(Available|Open)$ ]] && echo открыт || echo закрыт)" "$([[ "$port25" =~ ^(Available|Open)$ ]] && echo ok || echo warn)"
     dnsbl=$(printf '%s\n' "$txt" | grep -m1 -iE 'Blacklisted' | grep -oE 'Blacklisted[[:space:]]*[0-9]+' | grep -oE '[0-9]+' | head -1)
     [[ -n "$dnsbl" ]] && mt_metric "DNSBL" "$dnsbl" "$([[ "$dnsbl" == "0" ]] && echo ok || echo bad)"
-    # Risk Score по базам -> строки-сервисы (значение «score · level», цвет по уровню)
-    printf '%s\n' "$txt" | grep -E '^[[:space:]]*(IP2Location|Scamalytics|ipapi|AbuseIPDB|DB-?IP|IPQS):' | while read -r line; do
+    # Risk Score по базам -> строки-сервисы (значение «score · level», цвет по уровню).
+    # На dual-stack без -4 базы повторяются во втором блоке — берём только первый отчёт.
+    printf '%s\n' "$txt" | grep -E '^[[:space:]]*(IP2Location|Scamalytics|ipapi|AbuseIPDB|DB-?IP|IPQS):' \
+        | awk -F: '{ k=$1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); if (!seen[k]++) print }' \
+        | while read -r line; do
         local db rest score level st v
         db=$(printf '%s' "$line" | sed -E 's/^[[:space:]]*([A-Za-z0-9-]+):.*/\1/')
         rest=$(printf '%s' "$line" | sed -E 's/^[[:space:]]*[A-Za-z0-9-]+:[[:space:]]*//')  # после имени базы (в имени бывают цифры: IP2Location)
@@ -3456,14 +3679,14 @@ parse_pingmap() {
         gg="${gl%%:*}"
         v=$(printf '%s\n' "$txt" | grep -m1 -oE "Средняя \\(${gg}\\): [0-9]+(\\.[0-9]+)? ms" | grep -oE '[0-9]+(\.[0-9]+)?')
         [[ -n "$v" ]] && mt_metric "${gl##*:}" "${v} ms" \
-            "$(awk -v x="$v" 'BEGIN{ print (x+0<80)?"ok":(x+0<=200)?"warn":"bad" }')"
+            "$(LC_ALL=C awk -v x="$v" 'BEGIN{ print (x+0<80)?"ok":(x+0<=200)?"warn":"bad" }')"
     done
     local worst
     worst=$(printf '%s\n' "$txt" | grep -m1 -oE 'Худший узел: .+$' | sed -E 's/^Худший узел: //; s/ \([a-z]+[0-9]+\)//')
     if [[ -n "$worst" ]]; then
         v=$(printf '%s' "$worst" | grep -oE '[0-9]+(\.[0-9]+)?' | tail -1)
         if printf '%s' "$worst" | grep -qE 'потер|ответа'; then st="bad"
-        elif [[ -n "$v" ]] && awk -v a="$v" 'BEGIN{ exit !(a>150) }'; then st="warn"
+        elif [[ -n "$v" ]] && LC_ALL=C awk -v a="$v" 'BEGIN{ exit !(a>150) }'; then st="warn"
         else st="ok"; fi
         mt_metric "Худший" "$worst" "$st"
     fi
@@ -5692,7 +5915,7 @@ spin_run() {
         return $rc
     fi
 
-    "$@" >"$log" 2>&1 &
+    "$@" >"$log" 2>&1 9>&- &
     local pid=$! i=0
     local -a fr; local gok='✔' gbad='✖'
     # Брайлевские точки и галочка требуют UTF-8; в C/POSIX-локали консоль
@@ -6119,6 +6342,8 @@ step_proof_finish() {
         case "$code:$MT_RESP_V" in
             200:done)   printf '%s' "${MT_RESP_A[0]:-}" > "$SUMMARY_DIR/tg.ok"; : > "$d/done"; return 0 ;;
             200:failed) printf 'бот не нарисовал картинки (%s)' "$(mt_clean "${MT_RESP_A[0]:-}")" > "$d/fail"; return 1 ;;
+            200:revoked|401:*|403:*|404:*|409:*|410:*)
+                        printf '%s' "$(mt_proof_why "$code" "$MT_RESP_V" "${MT_RESP_A[0]:-}")" > "$d/fail"; return 1 ;;
         esac
     done
     # бот не успел за 5 минут — пост придёт позже; второй, неподписанный, не шлём
@@ -6305,6 +6530,9 @@ render_album_summary() {
             spin_run "Отправляю сводку в Telegram" step_tg_deliver
             mt_tg_report
         fi
+        if [[ "$MT_IMGDB" != "1" || -e "$SUMMARY_DIR/tg.ok" ]]; then
+            return 0
+        fi
         echo -e "  ${YELLOW}Страницы не собрались — соберу одной картинкой.${NC}"
         return 1
     fi
@@ -6373,6 +6601,10 @@ render_and_upload_summary() {
     [[ -n "$out" ]] || out="$SUMMARY_DIR/summary.svg"
 
     echo -e "  Локально: ${BOLD}${out}${NC}"
+
+    if [[ "$MT_IMGDB" != "1" ]]; then
+        return 0
+    fi
 
     if spin_run "Загружаю на хостинг" step_upload; then
         local url life="временная"

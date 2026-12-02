@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # --render-data с единственным тестом ТСПУ: renderer должен отдать не только
 # обложку, но и страницу теста с метриками/чипами и строками в summary.txt.
-# MT_RENDER_SCRIPT позволяет прогнать тот же стенд против вендоренной копии
-# рендера из amber-relay (по умолчанию — текущий multitest.sh).
+# MT_RENDER_SCRIPT позволяет прогнать тот же стенд против закреплённой копии
+# рендера на сервере (по умолчанию — текущий multitest.sh).
 . "$(dirname "$0")/lib.sh"
 export LC_ALL=C.UTF-8
 MT_RENDER_SCRIPT="${MT_RENDER_SCRIPT:-$T_ROOT/multitest.sh}"

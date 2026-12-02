@@ -6,6 +6,7 @@ t_fake_curl
 MT_STATE_DIR="$T_W/state"; MT_CONF="$MT_STATE_DIR/agent.conf"
 MT_AGENT_DIR="$T_W/agent"; MT_AGENT_UNIT="$T_W/unit/multitest-agent.service"; MT_SYSTEMD="$T_W/systemd"
 MT_LOCK_FILE="$T_W/lock"
+MT_CONTAINER=0
 # команда и копия службы — во временном каталоге: отвязка и revoked их удаляют
 MT_CLI_BIN="$T_W/usr/bin/multitest"; MT_AGENT_BIN="$T_W/usr/lib/multitest/multitest"
 mkdir -p "$MT_AGENT_DIR" "$T_W/unit" "$MT_SYSTEMD"
@@ -107,8 +108,12 @@ MT_SELF="$0"
 check "служба установлена"               '[ $rc = 0 ] && [ -f "$MT_AGENT_UNIT" ] && grep -q "enable --now multitest-agent" "$T_W/systemctl"'
 check "unit: --agent, 78 без рестарта"   'grep -qx "ExecStart=$MT_AGENT_BIN --agent" "$MT_AGENT_UNIT" && grep -q "^RestartPreventExitStatus=78$" "$MT_AGENT_UNIT"'
 check "unit: SHELL и рабочий каталог"    'grep -q "^Environment=SHELL=/bin/bash HOME=$MT_AGENT_DIR/work " "$MT_AGENT_UNIT" && grep -q "^WorkingDirectory=$MT_AGENT_DIR/work$" "$MT_AGENT_UNIT"'
-check "unit: systemd-изоляция"           'grep -qx "ProtectHome=yes" "$MT_AGENT_UNIT" && grep -qx "PrivateTmp=yes" "$MT_AGENT_UNIT" && grep -qx "MemoryMax=1G" "$MT_AGENT_UNIT"'
-check "unit: без Nice/ProtectSystem"     '! grep -qE "^(Nice|IOSchedulingClass|ProtectSystem|UMask)=" "$MT_AGENT_UNIT"'
+check "unit: systemd-изоляция (KVM)"     'grep -qx "ProtectHome=yes" "$MT_AGENT_UNIT" && grep -qx "PrivateTmp=yes" "$MT_AGENT_UNIT" && grep -qx "TasksMax=1024" "$MT_AGENT_UNIT" && ! grep -q "^MemoryMax=" "$MT_AGENT_UNIT"'
+check "unit: без Nice/ProtectSystem"     '! grep -qE "^(Nice|IOSchedulingClass|ProtectSystem|UMask|MemoryMax)=" "$MT_AGENT_UNIT"'
+u_ct=$(MT_CONTAINER=1 mt_agent_unit)
+check "unit: контейнер без mount-ns"     'printf "%s\n" "$u_ct" | grep -qx "RestrictRealtime=yes" && printf "%s\n" "$u_ct" | grep -qx "TasksMax=1024" && ! printf "%s\n" "$u_ct" | grep -qE "^(ProtectHome|PrivateTmp|ProtectKernelLogs|ProtectControlGroups|RestrictNamespaces|MemoryMax)="'
+u_ct2=$(MT_CONTAINER=auto; systemd-detect-virt() { return 0; }; mt_agent_unit)
+check "unit: автодетект контейнера"      '! printf "%s\n" "$u_ct2" | grep -qE "^(ProtectHome|PrivateTmp|RestrictNamespaces)="'
 
 # 11. Без MT_UPDATE_KEYS upgrade не качает (fail-closed), а фоновый таймер выключен по умолчанию
 pair; fresh
@@ -142,6 +147,7 @@ if command -v openssl >/dev/null 2>&1; then
     check "подпись: битая подпись отклонена до запуска" '! [ -e "$T_W/pwn_upd" ] && ! [ -e "$T_W/calls" ] && grep -q "подпись обновления не прошла" "$T_W/out"'
 
     pair; fresh
+    mkdir -p "${MT_CLI_BIN%/*}"; cp "$T_ROOT/multitest.sh" "$MT_CLI_BIN"
     t_respond 200 "ok"                               # hello
     t_respond 200 "upgrade"                          # poll
     # Пишем тело напрямую (t_respond добавил бы лишний \n и сломал подпись)
@@ -150,6 +156,7 @@ if command -v openssl >/dev/null 2>&1; then
     MT_UPDATE_KEYS="r1 $UPUB" MT_AGENT_POLLS=1 mt_agent_main > "$T_W/out" 2>&1
     check "upgrade из бота: reexec вызван"      'grep -qx "REEXEC" "$T_W/calls"'
     check "upgrade из бота: копия заменена"     'grep -q "signed-release" "$MT_AGENT_BIN"'
+    check "upgrade из бота: CLI тоже обновлён"  'grep -q "signed-release" "$MT_CLI_BIN"'
     check "upgrade из бота: тянул REPO_URL и .sig" 'grep -qxF "$REPO_URL" "$T_W/curl/argv.3" && grep -qxF "${REPO_URL}.sig" "$T_W/curl/argv.4"'
 
     # 12. Слежение за репозиторием при MT_AUTO_UPDATE=1: таймер — самообновление между опросами
@@ -207,4 +214,83 @@ t_respond 200 "ok"                                   # start
 t_respond 200 "ok"                                   # failed
 mt_agent_job "job Jbbr2222222222222222 bbr_cake" > "$T_W/out" 2>&1
 check "BBR: причина bbr_cake"              'grep -qx "reason=bbr_cake" "$T_W/curl/argv.2"'
+STUB_CC=bbr; STUB_QD=cake
+
+# 17. [MA-8] Отзыв (revoked) внутри задания (step_tg_deliver стёр конфиг) → selfremove и 78, без 401-цикла
+pair; fresh; : > "$MT_AGENT_UNIT"; mkdir -p "${MT_AGENT_BIN%/*}"; : > "$MT_AGENT_BIN"
+rm -f "$MT_AGENT_DIR/agent.runs"
+t_respond 200 "ok"                                   # hello
+t_respond 200 "job Jrev1111111111111111 ip_region"   # poll 1
+t_respond 200 "ok"                                   # start
+t_respond 200 "ok"                                   # progress
+t_respond 200 "ok"                                   # failed no_deliver (не важно)
+(
+    render_and_upload_summary() { mt_conf_wipe; : > "$SUMMARY_DIR/tg.revoked"; }
+    MT_AGENT_POLLS=5 mt_agent_main
+) > "$T_W/out" 2>&1; rc=$?
+check "revoked в задании → 78, selfremove, без повторного poll" \
+    '[ $rc = 78 ] && [ ! -e "$MT_CONF" ] && [ ! -e "$MT_AGENT_UNIT" ] && grep -q "disable multitest-agent" "$T_W/systemctl" && [ "$(grep -lx "wait=25" "$T_W"/curl/argv.* | wc -l)" = 1 ]'
+
+# 18. [MA-9] 200:upgrade не блокирует цикл сна на 300/3600 с и продолжает принимать задания + явный лог без openssl
+pair; fresh; rm -f "$MT_AGENT_DIR/agent.runs" "$T_W/sleeps"
+t_respond 200 "ok"                                   # hello (resp.1)
+t_respond 200 "upgrade"                              # poll 1 (resp.2) → REPO_URL resp.3 отсутствует (код 7 → urc=2)
+printf '200' > "$T_W/curl/resp.4.code"; printf 'job Jupg1111111111111111 ip_region\n' > "$T_W/curl/resp.4.body"
+printf '200' > "$T_W/curl/resp.5.code"; printf 'ok\n' > "$T_W/curl/resp.5.body"
+printf '200' > "$T_W/curl/resp.6.code"; printf 'ok\n' > "$T_W/curl/resp.6.body"
+(
+    sleep() { echo "$1" >> "$T_W/sleeps"; }
+    MT_UPDATE_KEYS="r1 AAAA" MT_AGENT_POLLS=2 mt_agent_main
+) > "$T_W/out" 2>&1
+check "upgrade сбой: нет sleep 300/3600"   '! grep -qE "^(300|3600)$" "$T_W/sleeps" 2>/dev/null'
+check "upgrade сбой: следующее задание выполнено" 'grep -q "^CAPTURE run_ip_region" "$T_W/calls"'
+
+pair; fresh
+t_respond 200 "#!/bin/bash"                          # REPO_URL (другой хэш, чем MT_SELF)
+(
+    command() { [[ "$1" == -v && "$2" == openssl ]] && return 1; builtin command "$@"; }
+    MT_UPDATE_KEYS="r1 AAAA" mt_agent_selfupdate
+) > "$T_W/out" 2>&1; rc=$?
+check "selfupdate без openssl: явная ошибка и rc 2" '[ $rc = 2 ] && grep -qF "нет openssl" "$T_W/out"'
+
+# 19. [MA-5] Сторож BBR не наследует fd 9 (flock) и убирает временный файл при SIGTERM
+pair; fresh; rm -f "$MT_AGENT_DIR/bbr.last" "$T_W/wd_fd9"
+t_respond 200 "ok"; t_respond 200 "ok"
+(
+    mt_agent_watchdog() {
+        if : >&9; then echo "OPEN" > "$T_W/wd_fd9"; else echo "CLOSED" > "$T_W/wd_fd9"; fi 2>/dev/null
+    }
+    mt_agent_job "job Jbbr5555555555555555 bbr_cake"
+) > "$T_W/out" 2>&1
+check "BBR watchdog: fd 9 закрыт"          '[ "$(cat "$T_W/wd_fd9" 2>/dev/null)" = CLOSED ]'
+
+wdir="$T_W/wdtmp"; mkdir -p "$wdir"
+MT_JOB_DIR="$T_W/wdjob"; mkdir -p "$MT_JOB_DIR"
+(
+    TMPDIR="$wdir"
+    sleep() { command sleep 30; }
+    mt_agent_watchdog $(( $(date +%s) + 600 )) &
+    wp=$!
+    command sleep 0.3
+    kill "$wp" 2>/dev/null
+    wait "$wp" 2>/dev/null
+)
+check "watchdog SIGTERM: временный файл удалён" '[ -z "$(ls -A "$wdir" 2>/dev/null)" ]'
+
+# 20. [MA-6] mt_agent_refresh отслеживает изменение unit → mt_agent_reexec делает systemctl restart --no-block
+fresh; MT_SELF="$T_ROOT/multitest.sh"
+printf '[Service]\nExecStart=%s --agent\nMemoryMax=1G\n' "$MT_AGENT_BIN" > "$MT_AGENT_UNIT"
+mt_agent_refresh "$T_ROOT/multitest.sh"
+check "refresh при смене unit: MT_UNIT_CHANGED=1" '[ "$MT_UNIT_CHANGED" = 1 ]'
+mt_agent_refresh "$T_ROOT/multitest.sh"
+check "refresh без смены unit: MT_UNIT_CHANGED=0" '[ "$MT_UNIT_CHANGED" = 0 ]'
+rm -f "$T_W/systemctl"
+(
+    MULTITEST_TEST=1 source "$T_ROOT/multitest.sh" ""
+    MT_SYSTEMD="$T_W/systemd"; MT_AGENT_UNIT="$T_W/unit/multitest-agent.service"
+    systemctl() { echo "systemctl $*" >> "$T_W/systemctl"; return 0; }
+    MT_UNIT_CHANGED=1 mt_agent_reexec
+)
+rc=$?
+check "reexec при смене unit: systemctl restart --no-block" '[ $rc = 0 ] && grep -qx "systemctl restart --no-block multitest-agent" "$T_W/systemctl"'
 t_finish

@@ -115,4 +115,9 @@ check "ТСПУ: разбор всё ещё работает"             'parse
 
 up_imgdb() { printf 'https://x.test/a\\033]52;c;QUJD\\007'; }
 check "хостинг: ссылка обезврежена"               '[[ "$(upload_report /dev/null 2>/dev/null)" != *\\* ]]'
+
+# Пустой вывод ipregion (напр. отказ по зависимостям): никаких фантомных «Сервисов: 1»
+printf 'Missing dependencies: util-linux\nDo you want to install them? [y/N]: \n' > "$T_W/ipr_empty.log"
+parse_test_output run_ip_region "$T_W/ipr_empty.log" "$T_W/ipr_empty.m" "$T_W/ipr_empty.s"
+check "parse_ipregion: пустой вывод -> 0 метрик"  '[ ! -s "$T_W/ipr_empty.m" ] && [ ! -s "$T_W/ipr_empty.s" ]'
 t_finish
