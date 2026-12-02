@@ -4,7 +4,7 @@
 #  Multitest — интерактивный скрипт диагностики сервера
 # ============================================================
 
-SCRIPT_VERSION="3.4"
+SCRIPT_VERSION="3.5"
 # Откуда --install, обновления и подсказки качают скрипт.
 REPO_URL="https://raw.githubusercontent.com/saveksme/multitest/master/multitest.sh"
 

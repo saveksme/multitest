@@ -25,15 +25,15 @@ for c in 120 68 67 50 49 30; do logo_at "$c"; done
       printf '  %s  %s\n' "$(mono "${MT_LOGO_MIKU[$i]}")" "${MT_LOGO_WORD[$i]}"
   done
   echo
-  echo "  v3.4 ─ диагностика и тестирование сервера"; echo "  IP · DPI · iPerf3 · YABS · Telegram"; } > "$T_W/want"
+  echo "  v3.5 ─ диагностика и тестирование сервера"; echo "  IP · DPI · iPerf3 · YABS · Telegram"; } > "$T_W/want"
 { printf '  %s\n' "${MT_LOGO_WORD[@]}"; echo
-  echo "  v3.4 ─ диагностика и тестирование сервера"; echo "  IP · DPI · iPerf3 · YABS · Telegram"; } > "$T_W/want-word"
-check "версия 3.4"                     '[ "$SCRIPT_VERSION" = 3.4 ]'
+  echo "  v3.5 ─ диагностика и тестирование сервера"; echo "  IP · DPI · iPerf3 · YABS · Telegram"; } > "$T_W/want-word"
+check "версия 3.5"                     '[ "$SCRIPT_VERSION" = 3.5 ]'
 check "120 кол.: мику, надпись, подпись" 'cmp -s "$T_W/want" "$T_W/logo.120"'
 check "68 кол.: мику влезает (≤ 67)"   '[ "$(widest "$T_W/logo.68")" -le 67 ] && cmp -s "$T_W/want" "$T_W/logo.68"'
 check "67 кол.: только надпись"        '! grep -qF "█" "$T_W/logo.67" && cmp -s "$T_W/want-word" "$T_W/logo.67"'
 check "50 кол.: влезает (≤ 49)"        '[ "$(widest "$T_W/logo.50")" -le 49 ] && cmp -s "$T_W/want-word" "$T_W/logo.50"'
-check "49 кол.: две строки текстом"    '! grep -qF "|_|  |_|" "$T_W/logo.49" && grep -qxF "  MULTITEST v3.4" "$T_W/logo.49"'
+check "49 кол.: две строки текстом"    '! grep -qF "|_|  |_|" "$T_W/logo.49" && grep -qxF "  MULTITEST v3.5" "$T_W/logo.49"'
 check "без терминала — без цвета"      '! grep -q $'"'"'\033'"'"' "$T_W"/logo.*'
 check "хвостов пробелов нет"           '! grep -q " $" "$T_W"/logo.*'
 t_finish

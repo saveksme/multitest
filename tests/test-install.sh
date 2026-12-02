@@ -142,10 +142,10 @@ check "mt_ver_lt: 3.3 < 3.4 и 3.9 < 3.10"             'mt_ver_lt 3.3 3.4 && mt_
 check "mt_ver_lt: !(3.10 < 3.9) и !(3.3 < 3.3)"       '! mt_ver_lt 3.10 3.9 && ! mt_ver_lt 3.3 3.3 && ! mt_ver_lt 3.4 3.3'
 
 fresh; MT_SELF="$T_W/new.sh"; mt_agent_install >/dev/null 2>&1
-sed 's/^SCRIPT_VERSION="3\.4"/SCRIPT_VERSION="3.5"/' "$T_W/new.sh" > "$T_W/v35.sh"
-cp "$T_W/v35.sh" "$MT_AGENT_BIN"; MT_SELF="$MT_CLI_BIN"; rm -f "$T_W/systemctl"
+sed 's/^SCRIPT_VERSION="3\.5"/SCRIPT_VERSION="3.6"/' "$T_W/new.sh" > "$T_W/v36.sh"
+cp "$T_W/v36.sh" "$MT_AGENT_BIN"; MT_SELF="$MT_CLI_BIN"; rm -f "$T_W/systemctl"
 mt_agent_sync
-check "sync не откатывает 3.5 на 3.4"                  'same "$MT_AGENT_BIN" "$T_W/v35.sh" && [ ! -e "$T_W/systemctl" ]'
+check "sync не откатывает 3.6 на 3.5"                  'same "$MT_AGENT_BIN" "$T_W/v36.sh" && [ ! -e "$T_W/systemctl" ]'
 
 # Та же версия, но копия агента новее по mtime и unit не менялся — тоже без отката
 fresh; MT_SELF="$T_W/new.sh"; mt_agent_install >/dev/null 2>&1
